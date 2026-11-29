@@ -46,7 +46,7 @@ export function LoginView() {
     <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
       <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-8">
         <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 leading-tight">
-          SEDI DISTRITO 18-B OMOA
+          Bienvenido a SEDI
           <span className="block text-[11px] font-sans font-medium tracking-normal text-slate-500 mt-0.5">
             Version en fase Beta
           </span>
@@ -63,11 +63,11 @@ export function LoginView() {
               <p className="text-xs font-medium text-blue-700">
                 Dirección Departamental de Educación de Cortés
               </p>
-              <h1 className="font-display text-2xl sm:text-3xl font-bold text-slate-900 leading-tight text-balance">
-                Sistema Estadístico Distrital N° 18-B, Omoa
+              <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#120f2b] leading-tight text-balance">
+                Sistema Estadístico Distrital, Omoa
               </h1>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Sistema de control estadístico distrital SEDI
+                El Sistema Estadístico Distrital (SEDI), fue creado para facilitar el intercambio de datos estadísticos de los centros educativos de Omoa generando los parte mensuales y demás documentos estadísticos del municipio.
                 <span className="block mt-2 text-xs text-slate-500 leading-relaxed">
                   Plataforma creada por Lic. Obed Alberto López Nolasco
                 </span>

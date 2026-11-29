@@ -52,6 +52,7 @@ export interface UserProfile {
   dni: string;
   role: UserRole;
   adminPosition?: AdminPosition;
+  assignedDistrict?: DistrictCode;
   needsOnboarding?: boolean;
   schoolId: string;
   schoolName: string;
@@ -89,6 +90,7 @@ export interface AdminUser {
   email: string;
   displayName: string;
   position?: AdminPosition;
+  assignedDistrict?: DistrictCode;
   addedBy: string;
   createdAt?: unknown;
 }

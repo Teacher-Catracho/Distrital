@@ -91,6 +91,7 @@ interface AdminSchoolReportUploadProps {
   monthlyReports: MonthlyReport[];
   annualReports: AnnualReport[];
   reportsLoaded?: boolean;
+  lockedDistrict?: DistrictCode | null;
   onGoToSchools?: () => void;
 }
 
@@ -102,10 +103,13 @@ export function AdminSchoolReportUpload({
   monthlyReports,
   annualReports,
   reportsLoaded = true,
+  lockedDistrict = null,
   onGoToSchools,
 }: AdminSchoolReportUploadProps) {
   const [kind, setKind] = useState<UploadReportKind>('parteMensual');
-  const [selectedDistrict, setSelectedDistrict] = useState<'all' | DistrictCode | 'unassigned'>('all');
+  const [selectedDistrict, setSelectedDistrict] = useState<'all' | DistrictCode | 'unassigned'>(
+    lockedDistrict ?? 'all'
+  );
   const [selectedCenterType, setSelectedCenterType] = useState<CenterTypeFilter>('all');
   const [schoolSearch, setSchoolSearch] = useState('');
   const [selectedSchoolId, setSelectedSchoolId] = useState<string>('');
@@ -113,6 +117,12 @@ export function AdminSchoolReportUpload({
   const [selectedMonth, setSelectedMonth] = useState<number>(() =>
     clampSchoolMonth(new Date().getMonth() + 1)
   );
+
+  useEffect(() => {
+    if (lockedDistrict) {
+      setSelectedDistrict(lockedDistrict);
+    }
+  }, [lockedDistrict]);
 
   const sortedSchools = useMemo(() => {
     return [...schools]
@@ -330,20 +340,27 @@ export function AdminSchoolReportUpload({
               Distrito
             </label>
             <select
+              disabled={Boolean(lockedDistrict)}
               value={selectedDistrict}
               onChange={(e) =>
                 setSelectedDistrict(e.target.value as 'all' | DistrictCode | 'unassigned')
               }
-              className="w-full px-2.5 py-2 border border-slate-300 bg-white"
+              className="w-full px-2.5 py-2 border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
             >
-              <option value="all">Todos los distritos</option>
-              {DISTRICT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-              {hasUnassignedDistrict && (
-                <option value="unassigned">Sin distrito asignado</option>
+              {lockedDistrict ? (
+                <option value={lockedDistrict}>{getDistrictLabel(lockedDistrict)}</option>
+              ) : (
+                <>
+                  <option value="all">Todos los distritos</option>
+                  {DISTRICT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                  {hasUnassignedDistrict && (
+                    <option value="unassigned">Sin distrito asignado</option>
+                  )}
+                </>
               )}
             </select>
           </div>

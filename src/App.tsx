@@ -22,7 +22,7 @@ import { DirectorDashboard, type DirectorSection } from './components/DirectorDa
 import { DirectorOnboarding } from './components/DirectorOnboarding';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginView } from './components/LoginView';
-import { formatAccountIdentifier } from './utils/saceCalculations';
+import { formatAccountIdentifier, getDistrictLabel, PRIMARY_ADMIN_EMAIL } from './utils/saceCalculations';
 
 function MainShell() {
   const { firebaseUser, profile, assignedSchool, isAdminMember, loading, logout } = useAuth();
@@ -60,7 +60,12 @@ function MainShell() {
     return <DirectorOnboarding />;
   }
 
-  const adminNav: { key: AdminSection; label: string; icon: typeof LayoutDashboard }[] = [
+  const isTechnicalAssistant =
+    isAdmin &&
+    (profile.email || '').toLowerCase() !== PRIMARY_ADMIN_EMAIL.toLowerCase() &&
+    profile.adminPosition === 'asistente_tecnico';
+
+  const allAdminNav: { key: AdminSection; label: string; icon: typeof LayoutDashboard }[] = [
     { key: 'overview', label: 'Tablero Distrital', icon: LayoutDashboard },
     { key: 'statisticalReports', label: 'Reportes estadísticos', icon: BarChart3 },
     { key: 'schools', label: 'Centros y Directores', icon: Building2 },
@@ -70,6 +75,13 @@ function MainShell() {
     { key: 'activities', label: 'Control de Cumplimiento', icon: ListChecks },
     { key: 'consolidated', label: 'Consolidados Excel y PDF', icon: FileSpreadsheet },
   ];
+
+  const adminNav = isTechnicalAssistant
+    ? allAdminNav.filter((item) => item.key !== 'users')
+    : allAdminNav;
+
+  const effectiveAdminSection: AdminSection =
+    isTechnicalAssistant && adminSection === 'users' ? 'overview' : adminSection;
 
   const directorNav: { key: DirectorSection; label: string; icon: typeof LayoutDashboard }[] = [
     { key: 'overview', label: 'Resumen del Centro', icon: LayoutDashboard },
@@ -81,7 +93,7 @@ function MainShell() {
   ];
 
   const currentTitle = isAdmin
-    ? adminNav.find((n) => n.key === adminSection)?.label || 'Tablero'
+    ? adminNav.find((n) => n.key === effectiveAdminSection)?.label || 'Tablero'
     : directorNav.find((n) => n.key === directorSection)?.label || 'Resumen';
 
   const renderSidebarContent = () => (
@@ -91,7 +103,13 @@ function MainShell() {
           SACE Distrito 18-B
         </p>
         <p className="text-xs text-slate-500 mt-0.5">
-          {isAdmin ? 'Dirección Distrital · Omoa' : 'Portal de Dirección'}
+          {isAdmin
+            ? isTechnicalAssistant
+              ? profile.assignedDistrict
+                ? `Asistente · ${getDistrictLabel(profile.assignedDistrict)}`
+                : 'Asistente · Sin distrito'
+              : 'Dirección Distrital · Omoa'
+            : 'Portal de Dirección'}
         </p>
       </div>
 
@@ -99,7 +117,7 @@ function MainShell() {
         {isAdmin
           ? adminNav.map((item) => {
               const Icon = item.icon;
-              const active = adminSection === item.key;
+              const active = effectiveAdminSection === item.key;
               return (
                 <button
                   key={item.key}
@@ -217,9 +235,11 @@ function MainShell() {
 
           <div className="text-xs text-slate-600 whitespace-nowrap shrink-0 hidden sm:block">
             {isAdmin
-              ? profile.adminPosition === 'asistente_tecnico'
-                ? 'Asistente Técnico · Dirección Distrital'
-                : 'Administrador Distrital'
+              ? isTechnicalAssistant
+                ? profile.assignedDistrict
+                  ? `Asistente Técnico · ${getDistrictLabel(profile.assignedDistrict)}`
+                  : 'Asistente Técnico · Sin distrito asignado'
+                : 'Administrador Distrital · Todos los distritos'
               : `Director(a) · ${assignedSchool?.saceCode}`}
           </div>
         </header>
@@ -228,7 +248,7 @@ function MainShell() {
           {isAdmin ? (
             <AdminDashboard
               profile={profile}
-              activeSection={adminSection}
+              activeSection={effectiveAdminSection}
               onSectionChange={setAdminSection}
             />
           ) : (

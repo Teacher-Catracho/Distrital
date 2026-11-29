@@ -34,14 +34,17 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AdminPosition,
   DistrictActivity,
+  DistrictCode,
   School,
   UserProfile,
   UserRole,
 } from '../types/sace';
 import {
+  DISTRICT_OPTIONS,
   PRIMARY_ADMIN_EMAIL,
   formatAccountIdentifier,
   getAdminPositionLabel,
+  getDistrictLabel,
   normalizeSaceCodeForAuth,
 } from '../utils/saceCalculations';
 import {
@@ -93,6 +96,7 @@ export function AdminUsersSection({
   const [editDni, setEditDni] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('director');
   const [editAdminPosition, setEditAdminPosition] = useState<AdminPosition>('asistente_tecnico');
+  const [editAssignedDistrict, setEditAssignedDistrict] = useState<DistrictCode | ''>('');
   const [editSchoolId, setEditSchoolId] = useState('');
   const [confirmDeleteUid, setConfirmDeleteUid] = useState<string | null>(null);
 
@@ -101,6 +105,7 @@ export function AdminUsersSection({
   const [asstIdentifier, setAsstIdentifier] = useState('');
   const [asstDni, setAsstDni] = useState('');
   const [asstPosition, setAsstPosition] = useState<AdminPosition>('asistente_tecnico');
+  const [asstDistrict, setAsstDistrict] = useState<DistrictCode>('18-B');
   const [asstPassword, setAsstPassword] = useState('Distrito18B*');
   const [showAsstPassword, setShowAsstPassword] = useState(false);
   const [createdAssistantReceipt, setCreatedAssistantReceipt] = useState<{
@@ -108,11 +113,13 @@ export function AdminUsersSection({
     identifier: string;
     password: string;
     position: AdminPosition;
+    assignedDistrict?: DistrictCode;
   } | null>(null);
 
   // Bulk user creation state
   const [bulkAccountType, setBulkAccountType] = useState<BulkUserAccountType>('director');
   const [bulkDefaultPassword, setBulkDefaultPassword] = useState('Sace2026*');
+  const [bulkDefaultDistrict, setBulkDefaultDistrict] = useState<DistrictCode>('18-B');
   const [showBulkPassword, setShowBulkPassword] = useState(false);
   const [bulkRows, setBulkRows] = useState<BulkUserDraftRow[]>([createEmptyBulkRow()]);
   const [showPasteBox, setShowPasteBox] = useState(false);
@@ -187,6 +194,7 @@ export function AdminUsersSection({
     setEditDni(u.dni || '');
     setEditRole(u.role);
     setEditAdminPosition(u.adminPosition || 'asistente_tecnico');
+    setEditAssignedDistrict(u.assignedDistrict || '');
     setEditSchoolId(u.schoolId || '');
     setBanner(null);
   };
@@ -203,6 +211,20 @@ export function AdminUsersSection({
       setBanner({
         type: 'err',
         text: 'Selecciona el centro educativo que se vinculará al director.',
+      });
+      return;
+    }
+
+    if (
+      effectiveRole === 'admin' &&
+      !isTargetPrimary &&
+      editAdminPosition === 'asistente_tecnico' &&
+      editAssignedDistrict !== '18' &&
+      editAssignedDistrict !== '18-B'
+    ) {
+      setBanner({
+        type: 'err',
+        text: 'Selecciona el distrito asignado (Distrito 18 o Distrito 18-B) para el Asistente Técnico.',
       });
       return;
     }
@@ -247,12 +269,18 @@ export function AdminUsersSection({
         const positionToSave: AdminPosition = isTargetPrimary
           ? 'administrador'
           : editAdminPosition;
+        const assistantDistrictToSave: DistrictCode | null =
+          positionToSave === 'asistente_tecnico' &&
+          (editAssignedDistrict === '18' || editAssignedDistrict === '18-B')
+            ? editAssignedDistrict
+            : null;
         const adminSnap = await getDoc(adminRef);
         if (adminSnap.exists()) {
           batch.update(adminRef, {
             email: editingUser.email,
             displayName: cleanName,
             position: positionToSave,
+            assignedDistrict: assistantDistrictToSave ?? deleteField(),
           });
         } else {
           batch.set(adminRef, {
@@ -260,6 +288,7 @@ export function AdminUsersSection({
             email: editingUser.email,
             displayName: cleanName,
             position: positionToSave,
+            ...(assistantDistrictToSave ? { assignedDistrict: assistantDistrictToSave } : {}),
             addedBy: currentProfile.uid,
             createdAt: serverTimestamp(),
           });
@@ -269,6 +298,7 @@ export function AdminUsersSection({
           dni: cleanDni,
           role: 'admin',
           adminPosition: positionToSave,
+          assignedDistrict: assistantDistrictToSave ?? deleteField(),
           needsOnboarding: false,
           schoolId: '',
           schoolName: '',
@@ -285,6 +315,7 @@ export function AdminUsersSection({
           dni: cleanDni,
           role: effectiveRole,
           adminPosition: deleteField(),
+          assignedDistrict: deleteField(),
           needsOnboarding:
             effectiveRole === 'pending' ? Boolean(editingUser.needsOnboarding) : false,
           schoolId: nextSchoolId,
@@ -374,14 +405,24 @@ export function AdminUsersSection({
       return;
     }
 
+    if (asstPosition === 'asistente_tecnico' && asstDistrict !== '18' && asstDistrict !== '18-B') {
+      setBanner({
+        type: 'err',
+        text: 'Selecciona el distrito asignado (Distrito 18 o Distrito 18-B).',
+      });
+      return;
+    }
+
     setActionBusy(true);
     try {
+      const assignedDistrict = asstPosition === 'asistente_tecnico' ? asstDistrict : undefined;
       const created = await createSingleAdminOrAssistantAccount({
         identifier: asstIdentifier,
         password: asstPassword,
         displayName: asstName,
         dni: asstDni,
         position: asstPosition,
+        assignedDistrict,
         adminUid: currentProfile.uid,
       });
 
@@ -391,10 +432,13 @@ export function AdminUsersSection({
         identifier: shownIdentifier,
         password: asstPassword,
         position: asstPosition,
+        assignedDistrict,
       });
       setBanner({
         type: 'ok',
-        text: `${getAdminPositionLabel(asstPosition)} "${asstName.trim()}" creado con acceso de administrador.`,
+        text: `${getAdminPositionLabel(asstPosition)}${
+          assignedDistrict ? ` (${getDistrictLabel(assignedDistrict)})` : ''
+        } "${asstName.trim()}" creado correctamente.`,
       });
       setAsstName('');
       setAsstIdentifier('');
@@ -522,6 +566,8 @@ export function AdminUsersSection({
         rows: nonEmptyRows,
         accountType: bulkAccountType,
         defaultPassword: bulkDefaultPassword,
+        defaultAssistantDistrict:
+          bulkAccountType === 'asistente_tecnico' ? bulkDefaultDistrict : undefined,
         existingSchools: schools,
         existingUsers: users,
         adminUid: currentProfile.uid,
@@ -632,7 +678,7 @@ export function AdminUsersSection({
         </div>
 
         <p className="text-[11px] text-slate-500">
-          Los Asistentes Técnicos de la Dirección Distrital operan con permisos completos de Administrador, incluido el acceso a Reportes estadísticos.
+          Los Asistentes Técnicos acceden únicamente a los centros educativos, reportes y actividades de su distrito asignado. El Administrador Distrital tiene acceso completo a todos los distritos.
         </p>
       </div>
 
@@ -746,16 +792,31 @@ export function AdminUsersSection({
                         </td>
                         <td className="px-4 py-2.5">
                           {u.role === 'admin' ? (
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border ${
-                                u.adminPosition === 'asistente_tecnico'
-                                  ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
-                                  : 'bg-blue-50 border-blue-200 text-blue-800'
-                              }`}
-                            >
-                              <ShieldCheck className="w-3 h-3" />
-                              {getAdminPositionLabel(u.adminPosition)}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border ${
+                                  u.adminPosition === 'asistente_tecnico'
+                                    ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                                    : 'bg-blue-50 border-blue-200 text-blue-800'
+                                }`}
+                              >
+                                <ShieldCheck className="w-3 h-3" />
+                                {getAdminPositionLabel(u.adminPosition)}
+                              </span>
+                              {u.adminPosition === 'asistente_tecnico' && (
+                                <span
+                                  className={`px-2 py-0.5 text-[11px] font-medium border ${
+                                    u.assignedDistrict
+                                      ? 'bg-slate-50 border-slate-200 text-slate-700'
+                                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                                  }`}
+                                >
+                                  {u.assignedDistrict
+                                    ? getDistrictLabel(u.assignedDistrict)
+                                    : 'Sin distrito'}
+                                </span>
+                              )}
+                            </div>
                           ) : u.role === 'director' ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium bg-emerald-50 border border-emerald-200 text-emerald-800">
                               <UserCheck className="w-3 h-3" />
@@ -778,8 +839,14 @@ export function AdminUsersSection({
                               )}
                             </div>
                           ) : (
-                            <span className="text-slate-400">
-                              {u.role === 'admin' ? 'Dirección Distrital 18-B' : '—'}
+                            <span className="text-slate-500">
+                              {u.role === 'admin'
+                                ? u.adminPosition === 'asistente_tecnico'
+                                  ? u.assignedDistrict
+                                    ? `Alcance: ${getDistrictLabel(u.assignedDistrict)}`
+                                    : 'Sin distrito asignado'
+                                  : 'Dirección Distrital (Todos los distritos)'
+                                : '—'}
                             </span>
                           )}
                         </td>
@@ -846,8 +913,7 @@ export function AdminUsersSection({
               Nueva cuenta de Asistente Técnico de la Dirección Distrital
             </h2>
             <p className="text-xs text-slate-600 mt-1">
-              Los Asistentes Técnicos se registran automáticamente con rol de{' '}
-              <strong>Administrador</strong> para consultar reportes estadísticos, revisar cuadros, gestionar fechas límite, validar cumplimiento y exportar consolidados sin cerrar tu sesión actual.
+              Los <strong>Asistentes Técnicos</strong> acceden únicamente a los centros educativos, reportes y cumplimiento de su <strong>distrito asignado</strong>. Los <strong>Administradores Distritales</strong> mantienen acceso a todos los distritos.
             </p>
           </div>
 
@@ -887,7 +953,7 @@ export function AdminUsersSection({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
                   N° de Identidad (DNI)
@@ -912,11 +978,37 @@ export function AdminUsersSection({
                   className="w-full px-3 py-2 text-sm border border-slate-300 bg-white focus:outline-none focus:border-blue-700"
                 >
                   <option value="asistente_tecnico">
-                    Asistente Técnico Distrital (Administrador)
+                    Asistente Técnico Distrital
                   </option>
-                  <option value="administrador">Administrador Distrital</option>
+                  <option value="administrador">Administrador Distrital (Todos)</option>
                 </select>
               </div>
+
+              {asstPosition === 'asistente_tecnico' ? (
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">
+                    Distrito asignado *
+                  </label>
+                  <select
+                    required
+                    value={asstDistrict}
+                    onChange={(e) => setAsstDistrict(e.target.value as DistrictCode)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 bg-white focus:outline-none focus:border-blue-700"
+                  >
+                    {DISTRICT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="flex flex-col justify-end pb-2">
+                  <p className="text-[11px] text-slate-600">
+                    Acceso completo a <strong>todos los distritos</strong> y gestión de usuarios.
+                  </p>
+                </div>
+              )}
 
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
@@ -968,7 +1060,7 @@ export function AdminUsersSection({
                 <CheckCircle2 className="w-4 h-4 text-blue-700" />
                 Credenciales listas para entregar al usuario:
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
                 <p>
                   Nombre: <strong>{createdAssistantReceipt.displayName}</strong>
                 </p>
@@ -979,6 +1071,14 @@ export function AdminUsersSection({
                 <p>
                   Contraseña:{' '}
                   <strong className="font-mono">{createdAssistantReceipt.password}</strong>
+                </p>
+                <p>
+                  Alcance:{' '}
+                  <strong>
+                    {createdAssistantReceipt.assignedDistrict
+                      ? getDistrictLabel(createdAssistantReceipt.assignedDistrict)
+                      : 'Todos los distritos'}
+                  </strong>
                 </p>
               </div>
             </div>
@@ -1095,10 +1195,23 @@ export function AdminUsersSection({
                     Al ingresar por primera vez, el director completará su <strong>nombre completo</strong>, <strong>DNI</strong>, <strong>teléfono</strong>, <strong>comunidad</strong> y <strong>niveles que atiende</strong>.
                   </p>
                 ) : (
-                  <p className="text-[11px] text-slate-600 pb-1">
-                    Todas las cuentas creadas recibirán privilegios completos de{' '}
-                    <strong>Administrador Distrital (Asistente Técnico)</strong>, con acceso a Reportes estadísticos, revisión y consolidados.
-                  </p>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      Distrito predeterminado (si la fila no indica uno) *
+                    </label>
+                    <select
+                      value={bulkDefaultDistrict}
+                      disabled={bulkRunning}
+                      onChange={(e) => setBulkDefaultDistrict(e.target.value as DistrictCode)}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 bg-white"
+                    >
+                      {DISTRICT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 )}
               </div>
             </div>
@@ -1160,7 +1273,7 @@ export function AdminUsersSection({
                 <p className="text-[11px] font-mono text-slate-500">
                   {bulkAccountType === 'director'
                     ? 'Formato: CODIGO_SACE, CONTRASEÑA (si omites la contraseña usará la predeterminada)'
-                    : 'Formato: CORREO_O_USUARIO, NOMBRE_COMPLETO, DNI, CONTRASEÑA'}
+                    : 'Formato: CORREO_O_USUARIO, NOMBRE_COMPLETO, DNI, CONTRASEÑA, DISTRITO (18 o 18-B)'}
                 </p>
                 <textarea
                   rows={5}
@@ -1169,7 +1282,7 @@ export function AdminUsersSection({
                   placeholder={
                     bulkAccountType === 'director'
                       ? '050300012B02, Sace2026*\n050300045P01, ClaveCentro02'
-                      : 'asistente1@educatrachos.hn, Lic. Carlos Méndez, 0501-1988-00987, Distrito18B*'
+                      : 'asistente1@educatrachos.hn, Lic. Carlos Méndez, 0501-1988-00987, Distrito18B*, 18-B'
                   }
                   className="w-full p-2.5 font-mono text-xs border border-slate-300 bg-white"
                 />
@@ -1209,6 +1322,9 @@ export function AdminUsersSection({
                           Nombre completo *
                         </th>
                         <th className="px-3 py-2 text-left font-semibold min-w-[140px]">DNI</th>
+                        <th className="px-3 py-2 text-left font-semibold min-w-[150px]">
+                          Distrito *
+                        </th>
                       </>
                     )}
                     <th className="px-3 py-2 text-left font-semibold min-w-[200px]">
@@ -1258,6 +1374,29 @@ export function AdminUsersSection({
                               placeholder="0501-1985-00123"
                               className="w-full px-2 py-1 font-mono border border-slate-300 bg-white"
                             />
+                          </td>
+                          <td className="px-2 py-1">
+                            <select
+                              disabled={bulkRunning}
+                              value={row.assignedDistrict || ''}
+                              onChange={(e) =>
+                                updateBulkRow(
+                                  row.id,
+                                  'assignedDistrict',
+                                  e.target.value
+                                )
+                              }
+                              className="w-full px-2 py-1 border border-slate-300 bg-white"
+                            >
+                              <option value="">
+                                Predet. ({bulkDefaultDistrict})
+                              </option>
+                              {DISTRICT_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
                           </td>
                         </>
                       )}
@@ -1463,23 +1602,53 @@ export function AdminUsersSection({
                     </div>
 
                     {editRole === 'admin' && (
-                      <div>
-                        <label className="block font-medium text-slate-700 mb-1">
-                          Cargo administrativo
-                        </label>
-                        <select
-                          value={editAdminPosition}
-                          onChange={(e) =>
-                            setEditAdminPosition(e.target.value as AdminPosition)
-                          }
-                          className="w-full px-3 py-1.5 border border-slate-300 bg-white"
-                        >
-                          <option value="asistente_tecnico">
-                            Asistente Técnico de la Dirección Distrital
-                          </option>
-                          <option value="administrador">Administrador Distrital</option>
-                        </select>
-                      </div>
+                      <>
+                        <div>
+                          <label className="block font-medium text-slate-700 mb-1">
+                            Cargo administrativo
+                          </label>
+                          <select
+                            value={editAdminPosition}
+                            onChange={(e) =>
+                              setEditAdminPosition(e.target.value as AdminPosition)
+                            }
+                            className="w-full px-3 py-1.5 border border-slate-300 bg-white"
+                          >
+                            <option value="asistente_tecnico">
+                              Asistente Técnico de la Dirección Distrital
+                            </option>
+                            <option value="administrador">
+                              Administrador Distrital (Todos los distritos)
+                            </option>
+                          </select>
+                        </div>
+
+                        {editAdminPosition === 'asistente_tecnico' && (
+                          <div>
+                            <label className="block font-medium text-slate-700 mb-1">
+                              Distrito asignado *
+                            </label>
+                            <select
+                              required
+                              value={editAssignedDistrict}
+                              onChange={(e) =>
+                                setEditAssignedDistrict(e.target.value as DistrictCode | '')
+                              }
+                              className="w-full px-3 py-1.5 border border-slate-300 bg-white"
+                            >
+                              <option value="">Selecciona un distrito...</option>
+                              {DISTRICT_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Este asistente solo visualizará y gestionará centros educativos de este distrito.
+                            </p>
+                          </div>
+                        )}
+                      </>
                     )}
 
                     {editRole === 'director' && (

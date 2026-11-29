@@ -1,13 +1,6 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import {
-  CACHE_SIZE_UNLIMITED,
-  getFirestore,
-  initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  type Firestore,
-} from 'firebase/firestore';
+import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const env = import.meta.env;
@@ -28,24 +21,7 @@ export const resolvedFirestoreDatabaseId =
 
 const app = initializeApp(resolvedFirebaseConfig);
 
-function createFirestoreInstance(): Firestore {
-  try {
-    return initializeFirestore(
-      app,
-      {
-        localCache: persistentLocalCache({
-          cacheSizeBytes: CACHE_SIZE_UNLIMITED,
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      resolvedFirestoreDatabaseId
-    );
-  } catch {
-    return getFirestore(app, resolvedFirestoreDatabaseId);
-  }
-}
-
-export const db = createFirestoreInstance();
+export const db = getFirestore(app, resolvedFirestoreDatabaseId);
 export const auth = getAuth(app);
 
 export function isFirestoreQuotaError(error: unknown): boolean {

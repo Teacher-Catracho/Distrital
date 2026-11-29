@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -71,6 +71,7 @@ interface StatisticalReportsExplorerProps {
   parteMensualReports: ParteMensualReport[];
   monthlyReports: MonthlyReport[];
   annualReports: AnnualReport[];
+  lockedDistrict?: DistrictCode | null;
   onInspectParteMensual?: (report: ParteMensualReport) => void;
   onInspectMonthly?: (report: MonthlyReport) => void;
   onInspectAnnual?: (report: AnnualReport) => void;
@@ -392,6 +393,7 @@ export function StatisticalReportsExplorer({
   parteMensualReports,
   monthlyReports,
   annualReports,
+  lockedDistrict = null,
   onInspectParteMensual,
   onInspectMonthly,
   onInspectAnnual,
@@ -405,13 +407,22 @@ export function StatisticalReportsExplorer({
   const [basicaScopeFilter, setBasicaScopeFilter] = useState<'all' | BasicaScope>('all');
   const [gradeFilter, setGradeFilter] = useState<string>('all');
   const [centerTypeFilter, setCenterTypeFilter] = useState<CenterTypeFilter>('all');
-  const [districtFilter, setDistrictFilter] = useState<'all' | DistrictCode | 'unassigned'>('all');
+  const [districtFilter, setDistrictFilter] = useState<'all' | DistrictCode | 'unassigned'>(
+    lockedDistrict ?? 'all'
+  );
   const [sectorFilter, setSectorFilter] = useState<'all' | SectorType>('all');
   const [modalityFilter, setModalityFilter] = useState<'all' | ModalityType>('all');
   const [statusFilter, setStatusFilter] = useState<StatusScope>('submitted_and_approved');
   const [schoolIdFilter, setSchoolIdFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [includeMissingSchools, setIncludeMissingSchools] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (lockedDistrict) {
+      setDistrictFilter(lockedDistrict);
+      setSchoolIdFilter('all');
+    }
+  }, [lockedDistrict]);
 
   // View controls
   const [activeTab, setActiveTab] = useState<ViewTab>('grades');
@@ -1096,7 +1107,7 @@ export function StatisticalReportsExplorer({
     basicaScopeFilter !== 'all' ||
     gradeFilter !== 'all' ||
     centerTypeFilter !== 'all' ||
-    districtFilter !== 'all' ||
+    districtFilter !== (lockedDistrict ?? 'all') ||
     sectorFilter !== 'all' ||
     modalityFilter !== 'all' ||
     statusFilter !== 'submitted_and_approved' ||
@@ -1108,7 +1119,7 @@ export function StatisticalReportsExplorer({
     setBasicaScopeFilter('all');
     setGradeFilter('all');
     setCenterTypeFilter('all');
-    setDistrictFilter('all');
+    setDistrictFilter(lockedDistrict ?? 'all');
     setSectorFilter('all');
     setModalityFilter('all');
     setStatusFilter('submitted_and_approved');
@@ -1510,20 +1521,27 @@ export function StatisticalReportsExplorer({
             </label>
             <select
               id="stat-filter-district"
+              disabled={Boolean(lockedDistrict)}
               value={districtFilter}
               onChange={(e) => {
                 setDistrictFilter(e.target.value as 'all' | DistrictCode | 'unassigned');
                 setSchoolIdFilter('all');
               }}
-              className="w-full px-2.5 py-2 border border-slate-300 bg-white"
+              className="w-full px-2.5 py-2 border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
             >
-              <option value="all">Todos los distritos</option>
-              {DISTRICT_OPTIONS.map((d) => (
-                <option key={d.value} value={d.value}>
-                  {d.label}
-                </option>
-              ))}
-              <option value="unassigned">Sin distrito asignado</option>
+              {lockedDistrict ? (
+                <option value={lockedDistrict}>{getDistrictLabel(lockedDistrict)}</option>
+              ) : (
+                <>
+                  <option value="all">Todos los distritos</option>
+                  {DISTRICT_OPTIONS.map((d) => (
+                    <option key={d.value} value={d.value}>
+                      {d.label}
+                    </option>
+                  ))}
+                  <option value="unassigned">Sin distrito asignado</option>
+                </>
+              )}
             </select>
           </div>
 

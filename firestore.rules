@@ -39,11 +39,65 @@ service cloud.firestore {
         request.auth.token.email == 'sace.1613199100383@sace18b.omoa.hn';
     }
 
+    function hasAdminDoc() {
+      return isActiveAuthUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function getAdminDocData() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
+    }
+
     function isAdmin() {
+      return isPrimaryAdmin() || hasAdminDoc();
+    }
+
+    function isAssistantAdmin() {
+      return !isPrimaryAdmin() &&
+        hasAdminDoc() &&
+        ('position' in getAdminDocData()) &&
+        getAdminDocData().position == 'asistente_tecnico';
+    }
+
+    function isDistrictAdmin() {
       return isPrimaryAdmin() || (
-        isActiveAuthUser() &&
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        hasAdminDoc() &&
+        (!('position' in getAdminDocData()) || getAdminDocData().position != 'asistente_tecnico')
       );
+    }
+
+    function hasValidAssistantDistrict() {
+      return isAssistantAdmin() &&
+        ('assignedDistrict' in getAdminDocData()) &&
+        getAdminDocData().assignedDistrict in ['18', '18-B'];
+    }
+
+    function schoolMatchesAssistantDistrict(schoolId) {
+      return isValidId(schoolId) &&
+        hasValidAssistantDistrict() &&
+        exists(/databases/$(database)/documents/schools/$(schoolId)) &&
+        ('district' in get(/databases/$(database)/documents/schools/$(schoolId)).data) &&
+        get(/databases/$(database)/documents/schools/$(schoolId)).data.district == getAdminDocData().assignedDistrict;
+    }
+
+    function schoolMatchesAssistantDistrictAfter(schoolId) {
+      return isValidId(schoolId) &&
+        hasValidAssistantDistrict() &&
+        existsAfter(/databases/$(database)/documents/schools/$(schoolId)) &&
+        ('district' in getAfter(/databases/$(database)/documents/schools/$(schoolId)).data) &&
+        getAfter(/databases/$(database)/documents/schools/$(schoolId)).data.district == getAdminDocData().assignedDistrict;
+    }
+
+    function canAdminAccessSchoolDoc(schoolData) {
+      return isDistrictAdmin() || (
+        hasValidAssistantDistrict() &&
+        ('district' in schoolData) &&
+        schoolData.district == getAdminDocData().assignedDistrict
+      );
+    }
+
+    function canAdminAccessSchoolId(schoolId) {
+      return isDistrictAdmin() || schoolMatchesAssistantDistrict(schoolId);
     }
 
     function getUserData() {
@@ -83,11 +137,12 @@ service cloud.firestore {
     // 3. Entity Validators
     function isValidAdminUser(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'addedBy', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'displayName', 'position', 'addedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'position', 'assignedDistrict', 'addedBy', 'createdAt']) &&
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         data.displayName is string && data.displayName.size() <= 160 &&
         (!('position' in data) || data.position in ['administrador', 'asistente_tecnico']) &&
+        (!('assignedDistrict' in data) || data.assignedDistrict in ['18', '18-B']) &&
         data.addedBy is string && data.addedBy.size() <= 128 &&
         data.createdAt is timestamp;
     }
@@ -124,7 +179,7 @@ service cloud.firestore {
           'schoolId', 'schoolName', 'saceCode', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'uid', 'email', 'displayName', 'dni', 'role', 'adminPosition', 'needsOnboarding',
+          'uid', 'email', 'displayName', 'dni', 'role', 'adminPosition', 'assignedDistrict', 'needsOnboarding',
           'schoolId', 'schoolName', 'saceCode', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
@@ -133,6 +188,7 @@ service cloud.firestore {
         data.dni is string && data.dni.size() <= 30 &&
         data.role in ['pending', 'director', 'admin'] &&
         (!('adminPosition' in data) || data.adminPosition in ['administrador', 'asistente_tecnico']) &&
+        (!('assignedDistrict' in data) || data.assignedDistrict in ['18', '18-B']) &&
         (!('needsOnboarding' in data) || data.needsOnboarding is bool) &&
         data.schoolId is string && data.schoolId.size() <= 128 &&
         data.schoolName is string && data.schoolName.size() <= 200 &&
@@ -400,25 +456,40 @@ service cloud.firestore {
 
     // 4. Collection Rules
 
-    // Admins registry
+    // Admins registry (District Admin only for management; owner can read own doc)
     match /admins/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming()) &&
+      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isDistrictAdmin());
+      allow list: if isDistrictAdmin();
+      allow create: if isValidId(uid) && isDistrictAdmin() && isValidAdminUser(incoming()) &&
         incoming().uid == uid && incoming().createdAt == request.time;
-      allow update: if isValidId(uid) && isAdmin() && isValidAdminUser(incoming()) &&
+      allow update: if isValidId(uid) && isDistrictAdmin() && isValidAdminUser(incoming()) &&
         incoming().uid == existing().uid && incoming().createdAt == existing().createdAt;
-      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+      allow delete: if isValidId(uid) && isDistrictAdmin() && uid != request.auth.uid;
     }
 
-    // Schools directory (No sensitive PII stored here)
+    // Schools directory (No sensitive PII stored here; Technical Assistants strictly scoped to assignedDistrict)
     match /schools/{schoolId} {
-      allow get: if isValidId(schoolId) && isSignedIn();
-      allow list: if isSignedIn();
+      allow get: if isValidId(schoolId) && isSignedIn() && (
+        !isAssistantAdmin() ||
+        (resource != null && canAdminAccessSchoolDoc(existing()))
+      );
+      allow list: if isSignedIn() && (
+        !isAssistantAdmin() ||
+        (
+          hasValidAssistantDistrict() &&
+          ('district' in resource.data) &&
+          resource.data.district == getAdminDocData().assignedDistrict
+        )
+      );
       allow create: if isValidId(schoolId) && isValidSchool(incoming()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          (
+            hasValidAssistantDistrict() &&
+            ('district' in incoming()) &&
+            incoming().district == getAdminDocData().assignedDistrict
+          ) ||
           (
             isCompletingProvisionedOnboarding(incoming().saceCode) &&
             incoming().directorUid == request.auth.uid &&
@@ -428,7 +499,14 @@ service cloud.firestore {
       allow update: if isValidId(schoolId) && isValidSchool(incoming()) &&
         incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          (
+            hasValidAssistantDistrict() &&
+            ('district' in existing()) &&
+            existing().district == getAdminDocData().assignedDistrict &&
+            ('district' in incoming()) &&
+            incoming().district == existing().district
+          ) ||
           (
             (
               isCompletingProvisionedOnboarding(existing().saceCode) ||
@@ -439,13 +517,21 @@ service cloud.firestore {
             incoming().directorUid == request.auth.uid
           )
         );
-      allow delete: if isValidId(schoolId) && isAdmin();
+      allow delete: if isValidId(schoolId) && (
+        isDistrictAdmin() ||
+        (
+          hasValidAssistantDistrict() &&
+          ('district' in existing()) &&
+          existing().district == getAdminDocData().assignedDistrict
+        )
+      );
     }
 
-    // PII-isolated school director phone contact (Admin + owning director only)
+    // PII-isolated school director phone contact (District Admin + Assistant of same district + owning director)
     match /schoolContacts/{schoolId} {
       allow get: if isValidId(schoolId) && (
-        isAdmin() ||
+        isDistrictAdmin() ||
+        schoolMatchesAssistantDistrict(schoolId) ||
         isDirectorOfSchool(schoolId) ||
         (
           isUserInProvisionedOnboarding() &&
@@ -458,10 +544,11 @@ service cloud.firestore {
           )
         )
       );
-      allow list: if isAdmin();
+      allow list: if isDistrictAdmin();
       allow create: if isValidId(schoolId) &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrictAfter(schoolId) ||
           isDirectorOfSchool(schoolId) ||
           (
             isUserInProvisionedOnboarding() &&
@@ -476,7 +563,8 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow update: if isValidId(schoolId) &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(schoolId) ||
           isDirectorOfSchool(schoolId) ||
           (
             isUserInProvisionedOnboarding() &&
@@ -488,19 +576,46 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
-      allow delete: if isValidId(schoolId) && isAdmin();
+      allow delete: if isValidId(schoolId) && (
+        isDistrictAdmin() ||
+        schoolMatchesAssistantDistrict(schoolId)
+      );
     }
 
-    // User profiles (PII protected: owner or admin only; creation strictly admin-only)
+    // User profiles (PII protected: owner or District Admin; role/adminPosition/assignedDistrict locked to District Admin)
     match /users/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(uid) && isSignedIn() && (
+        request.auth.uid == uid ||
+        isDistrictAdmin() ||
+        (
+          hasValidAssistantDistrict() &&
+          resource != null &&
+          isValidId(existing().schoolId) &&
+          schoolMatchesAssistantDistrict(existing().schoolId)
+        )
+      );
+      allow list: if isDistrictAdmin();
       allow create: if isValidId(uid) && isActiveAuthUser() &&
-        isAdmin() &&
         isValidUserProfile(incoming()) &&
         incoming().uid == uid &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          isDistrictAdmin() ||
+          (
+            request.auth.uid == uid &&
+            hasAdminDoc() &&
+            incoming().role == 'admin' &&
+            (
+              (!('position' in getAdminDocData()) && incoming().adminPosition == 'administrador') ||
+              (('position' in getAdminDocData()) && incoming().adminPosition == getAdminDocData().position)
+            ) &&
+            (
+              (!('assignedDistrict' in getAdminDocData()) && !('assignedDistrict' in incoming())) ||
+              (('assignedDistrict' in getAdminDocData()) && ('assignedDistrict' in incoming()) && incoming().assignedDistrict == getAdminDocData().assignedDistrict)
+            )
+          )
+        );
       allow update: if isValidId(uid) && isActiveAuthUser() &&
         isValidUserProfile(incoming()) &&
         incoming().uid == existing().uid &&
@@ -508,7 +623,19 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          (
+            hasValidAssistantDistrict() &&
+            existing().role == 'pending' &&
+            incoming().role == 'director' &&
+            !('adminPosition' in incoming()) &&
+            !('assignedDistrict' in incoming()) &&
+            isValidId(incoming().schoolId) &&
+            schoolMatchesAssistantDistrict(incoming().schoolId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'role', 'displayName', 'dni', 'schoolId', 'schoolName', 'saceCode', 'updatedAt'
+            ])
+          ) ||
           (
             request.auth.uid == uid &&
             incoming().role == existing().role &&
@@ -537,28 +664,51 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isValidId(uid) && isAdmin();
+      allow delete: if isValidId(uid) && isDistrictAdmin();
     }
 
-    // Director onboarding requests (legacy admin read/review only; self-registration disabled)
+    // Director onboarding requests (scoped by district for Technical Assistants)
     match /directorRequests/{uid} {
-      allow get: if isValidId(uid) && isSignedIn() && (request.auth.uid == uid || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(uid) && isAdmin() && isValidDirectorRequest(incoming()) &&
+      allow get: if isValidId(uid) && isSignedIn() && (
+        request.auth.uid == uid ||
+        isDistrictAdmin() ||
+        (
+          resource != null &&
+          hasValidAssistantDistrict() &&
+          (
+            (existing().schoolId != '' && schoolMatchesAssistantDistrict(existing().schoolId)) ||
+            (('proposedDistrict' in existing()) && existing().proposedDistrict == getAdminDocData().assignedDistrict)
+          )
+        )
+      );
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict();
+      allow create: if isValidId(uid) && isDistrictAdmin() && isValidDirectorRequest(incoming()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time;
-      allow update: if isValidId(uid) && isAdmin() && isValidDirectorRequest(incoming()) &&
+      allow update: if isValidId(uid) &&
+        (
+          isDistrictAdmin() ||
+          (
+            hasValidAssistantDistrict() &&
+            (
+              (existing().schoolId != '' && schoolMatchesAssistantDistrict(existing().schoolId)) ||
+              (('proposedDistrict' in existing()) && existing().proposedDistrict == getAdminDocData().assignedDistrict)
+            )
+          )
+        ) &&
+        isValidDirectorRequest(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
-      allow delete: if isValidId(uid) && isAdmin();
+      allow delete: if isValidId(uid) && isDistrictAdmin();
     }
 
     // Monthly SACE movement reports
     match /monthlyReports/{reportId} {
       allow get: if isValidId(reportId) && isSignedIn() && (
-        isAdmin() ||
+        isDistrictAdmin() ||
         (resource != null && (
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           existing().directorUid == request.auth.uid ||
           isDirectorOfSchool(existing().schoolId)
         )) ||
@@ -569,7 +719,7 @@ service cloud.firestore {
           reportId.matches('^[0-9]{4}_(0[1-9]|1[0-2])_' + getUserData().schoolId + '_(prebasica|basica|media)$')
         )
       );
-      allow list: if isAdmin() || (
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict() || (
         isSignedIn() && resource.data.directorUid == request.auth.uid
       );
       allow create: if isValidId(reportId) && isActiveAuthUser() &&
@@ -577,7 +727,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(incoming().schoolId) ||
           (
             incoming().directorUid == request.auth.uid &&
             incoming().status in ['draft', 'submitted'] &&
@@ -595,7 +746,8 @@ service cloud.firestore {
         incoming().schoolId == existing().schoolId &&
         incoming().level == existing().level &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           (
             (existing().directorUid == request.auth.uid || isDirectorOfSchool(existing().schoolId)) &&
             incoming().directorUid == existing().directorUid &&
@@ -609,14 +761,18 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isValidId(reportId) && isAdmin();
+      allow delete: if isValidId(reportId) && (
+        isDistrictAdmin() ||
+        schoolMatchesAssistantDistrict(existing().schoolId)
+      );
     }
 
     // Annual statistical reports
     match /annualReports/{reportId} {
       allow get: if isValidId(reportId) && isSignedIn() && (
-        isAdmin() ||
+        isDistrictAdmin() ||
         (resource != null && (
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           existing().directorUid == request.auth.uid ||
           isDirectorOfSchool(existing().schoolId)
         )) ||
@@ -627,7 +783,7 @@ service cloud.firestore {
           reportId.matches('^[0-9]{4}_' + getUserData().schoolId + '_(prebasica|basica|media)$')
         )
       );
-      allow list: if isAdmin() || (
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict() || (
         isSignedIn() && resource.data.directorUid == request.auth.uid
       );
       allow create: if isValidId(reportId) && isActiveAuthUser() &&
@@ -635,7 +791,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(incoming().schoolId) ||
           (
             incoming().directorUid == request.auth.uid &&
             incoming().status in ['draft', 'submitted'] &&
@@ -652,7 +809,8 @@ service cloud.firestore {
         incoming().schoolId == existing().schoolId &&
         incoming().level == existing().level &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           (
             (existing().directorUid == request.auth.uid || isDirectorOfSchool(existing().schoolId)) &&
             incoming().directorUid == existing().directorUid &&
@@ -666,14 +824,18 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isValidId(reportId) && isAdmin();
+      allow delete: if isValidId(reportId) && (
+        isDistrictAdmin() ||
+        schoolMatchesAssistantDistrict(existing().schoolId)
+      );
     }
 
     // Parte Mensual statistical & attendance reports
     match /parteMensualReports/{reportId} {
       allow get: if isValidId(reportId) && isSignedIn() && (
-        isAdmin() ||
+        isDistrictAdmin() ||
         (resource != null && (
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           existing().directorUid == request.auth.uid ||
           isDirectorOfSchool(existing().schoolId)
         )) ||
@@ -684,7 +846,7 @@ service cloud.firestore {
           reportId.matches('^[0-9]{4}_(0[1-9]|1[0-2])_' + getUserData().schoolId + '_(prebasica|basica|media)$')
         )
       );
-      allow list: if isAdmin() || (
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict() || (
         isSignedIn() && resource.data.directorUid == request.auth.uid
       );
       allow create: if isValidId(reportId) && isActiveAuthUser() &&
@@ -692,7 +854,8 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(incoming().schoolId) ||
           (
             incoming().directorUid == request.auth.uid &&
             incoming().status in ['draft', 'submitted'] &&
@@ -710,7 +873,8 @@ service cloud.firestore {
         incoming().schoolId == existing().schoolId &&
         incoming().level == existing().level &&
         (
-          isAdmin() ||
+          isDistrictAdmin() ||
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           (
             (existing().directorUid == request.auth.uid || isDirectorOfSchool(existing().schoolId)) &&
             incoming().directorUid == existing().directorUid &&
@@ -724,13 +888,17 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isValidId(reportId) && isAdmin();
+      allow delete: if isValidId(reportId) && (
+        isDistrictAdmin() ||
+        schoolMatchesAssistantDistrict(existing().schoolId)
+      );
     }
 
-    // District activities (created by admins, read by assigned directors)
+    // District activities (District Admin manages all; Assistants can create/manage own district activities)
     match /activities/{activityId} {
       allow get: if isValidId(activityId) && isSignedIn() && (
-        isAdmin() ||
+        isDistrictAdmin() ||
+        hasValidAssistantDistrict() ||
         (resource != null && (
           request.auth.uid in existing().assignedDirectorUids ||
           (
@@ -741,67 +909,86 @@ service cloud.firestore {
           )
         ))
       );
-      allow list: if isAdmin() || (
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict() || (
         isActiveAuthUser() && request.auth.uid in resource.data.assignedDirectorUids
       );
-      allow create: if isValidId(activityId) && isAdmin() &&
+      allow create: if isValidId(activityId) &&
+        (isDistrictAdmin() || hasValidAssistantDistrict()) &&
         isValidDistrictActivity(incoming()) &&
         incoming().createdByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(activityId) && isAdmin() &&
+      allow update: if isValidId(activityId) &&
+        (
+          isDistrictAdmin() ||
+          (hasValidAssistantDistrict() && existing().createdByUid == request.auth.uid) ||
+          (
+            hasValidAssistantDistrict() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['assignedDirectorUids', 'updatedAt']) &&
+            incoming().assignedDirectorUids.hasAll(existing().assignedDirectorUids)
+          )
+        ) &&
         isValidDistrictActivity(incoming()) &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
-      allow delete: if isValidId(activityId) && isAdmin();
+      allow delete: if isValidId(activityId) && (
+        isDistrictAdmin() ||
+        (hasValidAssistantDistrict() && existing().createdByUid == request.auth.uid)
+      );
     }
 
-    // Activity compliance records (admin marks WhatsApp evidence compliance, director reads own school)
+    // Activity compliance records (Assistants strictly scoped to schools in their assignedDistrict)
     match /activityCompliances/{complianceId} {
       allow get: if isValidId(complianceId) && isSignedIn() && (
-        isAdmin() ||
+        isDistrictAdmin() ||
         (resource != null && (
+          schoolMatchesAssistantDistrict(existing().schoolId) ||
           existing().directorUid == request.auth.uid ||
           isDirectorOfSchool(existing().schoolId)
         ))
       );
-      allow list: if isAdmin() || (
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict() || (
         isActiveAuthUser() && resource.data.directorUid == request.auth.uid
       );
-      allow create: if isValidId(complianceId) && isAdmin() &&
+      allow create: if isValidId(complianceId) &&
+        (isDistrictAdmin() || schoolMatchesAssistantDistrict(incoming().schoolId)) &&
         isValidActivityCompliance(incoming()) &&
         exists(/databases/$(database)/documents/activities/$(incoming().activityId)) &&
         exists(/databases/$(database)/documents/schools/$(incoming().schoolId)) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(complianceId) && isAdmin() &&
+      allow update: if isValidId(complianceId) &&
+        (isDistrictAdmin() || schoolMatchesAssistantDistrict(existing().schoolId)) &&
         isValidActivityCompliance(incoming()) &&
         incoming().activityId == existing().activityId &&
         incoming().schoolId == existing().schoolId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
-      allow delete: if isValidId(complianceId) && isAdmin();
+      allow delete: if isValidId(complianceId) && (
+        isDistrictAdmin() ||
+        schoolMatchesAssistantDistrict(existing().schoolId)
+      );
     }
 
-    // District statistical deadline configuration (non-PII calendar cutoffs)
+    // District statistical deadline configuration (District Admin writes; signed-in users read)
     match /districtConfig/{configId} {
       allow get: if isValidId(configId) && isSignedIn();
-      allow list: if isAdmin();
-      allow create: if isValidId(configId) && isAdmin() &&
+      allow list: if isDistrictAdmin() || hasValidAssistantDistrict();
+      allow create: if isValidId(configId) && isDistrictAdmin() &&
         isValidDistrictDeadlines(incoming()) &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isValidId(configId) && isAdmin() &&
+      allow update: if isValidId(configId) && isDistrictAdmin() &&
         isValidDistrictDeadlines(incoming()) &&
         incoming().year == existing().year &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedByUid == request.auth.uid &&
         incoming().updatedAt == request.time;
-      allow delete: if isValidId(configId) && isAdmin();
+      allow delete: if isValidId(configId) && isDistrictAdmin();
     }
   }
 }

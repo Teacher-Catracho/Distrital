@@ -71,6 +71,7 @@ import {
   MONTHS,
   PREBASICA_CENTER_TYPES,
   PREBASICA_GRADES,
+  PRIMARY_ADMIN_EMAIL,
   aggregateBasicaReports,
   aggregateMediaReports,
   aggregateParteMensualReports,
@@ -140,6 +141,16 @@ interface AdminDashboardProps {
 
 export function AdminDashboard({ profile, activeSection, onSectionChange }: AdminDashboardProps) {
   const { schools } = useAuth();
+  const isTechnicalAssistant =
+    (profile.email || '').toLowerCase() !== PRIMARY_ADMIN_EMAIL.toLowerCase() &&
+    profile.adminPosition === 'asistente_tecnico';
+  const assistantDistrict: DistrictCode | null =
+    isTechnicalAssistant &&
+    (profile.assignedDistrict === '18' || profile.assignedDistrict === '18-B')
+      ? profile.assignedDistrict
+      : null;
+  const hasMissingAssistantDistrict = isTechnicalAssistant && !assistantDistrict;
+
   const [year, setYear] = useState(DEFAULT_YEAR);
   const [requests, setRequests] = useState<DirectorRequest[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -156,7 +167,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     annual: false,
   });
   const [usersSubscribed, setUsersSubscribed] = useState(
-    activeSection === 'users' || activeSection === 'activities'
+    !isTechnicalAssistant && (activeSection === 'users' || activeSection === 'activities')
   );
   const [schoolContactsSubscribed, setSchoolContactsSubscribed] = useState(
     activeSection === 'schools'
@@ -240,15 +251,29 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
   const [consSchoolId, setConsSchoolId] = useState<string>('all');
 
   useEffect(() => {
-    if ((activeSection === 'users' || activeSection === 'activities') && !usersSubscribed) {
+    if (assistantDistrict) {
+      setNewDistrict(assistantDistrict);
+      setSchoolDistrictFilter(assistantDistrict);
+      setReviewDistrict(assistantDistrict);
+      setConsDistrict(assistantDistrict);
+      setConsSchoolId('all');
+    }
+  }, [assistantDistrict]);
+
+  useEffect(() => {
+    if (!isTechnicalAssistant && (activeSection === 'users' || activeSection === 'activities') && !usersSubscribed) {
       setUsersSubscribed(true);
     }
     if (activeSection === 'schools' && !schoolContactsSubscribed) {
       setSchoolContactsSubscribed(true);
     }
-  }, [activeSection, usersSubscribed, schoolContactsSubscribed]);
+  }, [isTechnicalAssistant, activeSection, usersSubscribed, schoolContactsSubscribed]);
 
   useEffect(() => {
+    if (hasMissingAssistantDistrict) {
+      setRequests([]);
+      return;
+    }
     const reqQuery = query(
       collection(db, 'directorRequests'),
       where('status', '==', 'pending')
@@ -264,10 +289,13 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     );
 
     return () => u1();
-  }, []);
+  }, [hasMissingAssistantDistrict]);
 
   useEffect(() => {
-    if (!usersSubscribed) return;
+    if (isTechnicalAssistant || !usersSubscribed) {
+      if (isTechnicalAssistant) setUsers([]);
+      return;
+    }
     const u2 = onSnapshot(
       collection(db, 'users'),
       (snap) => {
@@ -277,10 +305,52 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     );
 
     return () => u2();
-  }, [usersSubscribed]);
+  }, [isTechnicalAssistant, usersSubscribed]);
+
+  const scopedSchools = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant && assistantDistrict) {
+      return schools.filter((s) => s.district === assistantDistrict);
+    }
+    return schools;
+  }, [schools, isTechnicalAssistant, assistantDistrict, hasMissingAssistantDistrict]);
+
+  const scopedSchoolIds = useMemo(
+    () => new Set(scopedSchools.map((s) => s.id)),
+    [scopedSchools]
+  );
 
   useEffect(() => {
     if (!schoolContactsSubscribed) return;
+    if (isTechnicalAssistant) {
+      if (hasMissingAssistantDistrict || scopedSchools.length === 0) {
+        setSchoolContacts({});
+        return;
+      }
+      let cancelled = false;
+      Promise.all(
+        scopedSchools.map((s) =>
+          getDoc(doc(db, 'schoolContacts', s.id)).catch(() => null)
+        )
+      )
+        .then((snaps) => {
+          if (cancelled) return;
+          const next: Record<string, SchoolContact> = {};
+          for (const snap of snaps) {
+            if (snap && snap.exists()) {
+              next[snap.id] = snap.data() as SchoolContact;
+            }
+          }
+          setSchoolContacts(next);
+        })
+        .catch(() => {
+          if (!cancelled) setSchoolContacts({});
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const u8 = onSnapshot(
       collection(db, 'schoolContacts'),
       (snap) => {
@@ -294,9 +364,19 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     );
 
     return () => u8();
-  }, [schoolContactsSubscribed]);
+  }, [schoolContactsSubscribed, isTechnicalAssistant, hasMissingAssistantDistrict, scopedSchools]);
 
   useEffect(() => {
+    if (hasMissingAssistantDistrict) {
+      setMonthlyReports([]);
+      setAnnualReports([]);
+      setParteMensualReports([]);
+      setActivities([]);
+      setActivityCompliances([]);
+      setYearReportsLoaded({ parte: true, monthly: true, annual: true });
+      return;
+    }
+
     setYearReportsLoaded({ parte: false, monthly: false, annual: false });
 
     const u3 = onSnapshot(
@@ -359,25 +439,37 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       u6();
       u7();
     };
-  }, [year]);
+  }, [year, hasMissingAssistantDistrict]);
 
   useEffect(() => {
+    if (hasMissingAssistantDistrict) {
+      setInspectingAnnual(null);
+      return;
+    }
     setInspectingAnnual((prev) =>
-      prev ? annualReports.find((r) => r.id === prev.id) || prev : null
+      prev ? annualReports.find((r) => r.id === prev.id && (!isTechnicalAssistant || scopedSchoolIds.has(r.schoolId))) || prev : null
     );
-  }, [annualReports]);
+  }, [annualReports, hasMissingAssistantDistrict, isTechnicalAssistant, scopedSchoolIds]);
 
   useEffect(() => {
+    if (hasMissingAssistantDistrict) {
+      setInspectingParteMensual(null);
+      return;
+    }
     setInspectingParteMensual((prev) =>
-      prev ? parteMensualReports.find((r) => r.id === prev.id) || prev : null
+      prev ? parteMensualReports.find((r) => r.id === prev.id && (!isTechnicalAssistant || scopedSchoolIds.has(r.schoolId))) || prev : null
     );
-  }, [parteMensualReports]);
+  }, [parteMensualReports, hasMissingAssistantDistrict, isTechnicalAssistant, scopedSchoolIds]);
 
   useEffect(() => {
+    if (hasMissingAssistantDistrict) {
+      setInspectingMonthly(null);
+      return;
+    }
     setInspectingMonthly((prev) =>
-      prev ? monthlyReports.find((r) => r.id === prev.id) || prev : null
+      prev ? monthlyReports.find((r) => r.id === prev.id && (!isTechnicalAssistant || scopedSchoolIds.has(r.schoolId))) || prev : null
     );
-  }, [monthlyReports]);
+  }, [monthlyReports, hasMissingAssistantDistrict, isTechnicalAssistant, scopedSchoolIds]);
 
   useEffect(() => {
     const deadlinesDocId = `deadlines_${year}`;
@@ -399,24 +491,80 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     return () => unsubDeadlines();
   }, [year]);
 
+  const scopedRequests = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant && assistantDistrict) {
+      return requests.filter(
+        (r) =>
+          (r.schoolId && scopedSchoolIds.has(r.schoolId)) ||
+          r.proposedDistrict === assistantDistrict
+      );
+    }
+    return requests;
+  }, [requests, isTechnicalAssistant, assistantDistrict, hasMissingAssistantDistrict, scopedSchoolIds]);
+
+  const scopedParteMensualReports = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant) {
+      return parteMensualReports.filter((r) => scopedSchoolIds.has(r.schoolId));
+    }
+    return parteMensualReports;
+  }, [parteMensualReports, isTechnicalAssistant, hasMissingAssistantDistrict, scopedSchoolIds]);
+
+  const scopedMonthlyReports = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant) {
+      return monthlyReports.filter((r) => scopedSchoolIds.has(r.schoolId));
+    }
+    return monthlyReports;
+  }, [monthlyReports, isTechnicalAssistant, hasMissingAssistantDistrict, scopedSchoolIds]);
+
+  const scopedAnnualReports = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant) {
+      return annualReports.filter((r) => scopedSchoolIds.has(r.schoolId));
+    }
+    return annualReports;
+  }, [annualReports, isTechnicalAssistant, hasMissingAssistantDistrict, scopedSchoolIds]);
+
+  const scopedActivities = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant) {
+      return activities.filter(
+        (a) =>
+          a.targetSchoolIds.some((id) => scopedSchoolIds.has(id)) ||
+          (a.createdByUid === profile.uid && a.targetSchoolIds.length === 0)
+      );
+    }
+    return activities;
+  }, [activities, isTechnicalAssistant, hasMissingAssistantDistrict, scopedSchoolIds, profile.uid]);
+
+  const scopedActivityCompliances = useMemo(() => {
+    if (hasMissingAssistantDistrict) return [];
+    if (isTechnicalAssistant) {
+      return activityCompliances.filter((c) => scopedSchoolIds.has(c.schoolId));
+    }
+    return activityCompliances;
+  }, [activityCompliances, isTechnicalAssistant, hasMissingAssistantDistrict, scopedSchoolIds]);
+
   const pendingRequests = useMemo(
-    () => requests.filter((r) => r.status === 'pending'),
-    [requests]
+    () => scopedRequests.filter((r) => r.status === 'pending'),
+    [scopedRequests]
   );
 
   const yearAnnuals = useMemo(
-    () => annualReports.filter((r) => r.year === year),
-    [annualReports, year]
+    () => scopedAnnualReports.filter((r) => r.year === year),
+    [scopedAnnualReports, year]
   );
 
   const yearMonthlies = useMemo(
-    () => monthlyReports.filter((r) => r.year === year),
-    [monthlyReports, year]
+    () => scopedMonthlyReports.filter((r) => r.year === year),
+    [scopedMonthlyReports, year]
   );
 
   const yearPartesMensuales = useMemo(
-    () => parteMensualReports.filter((r) => r.year === year),
-    [parteMensualReports, year]
+    () => scopedParteMensualReports.filter((r) => r.year === year),
+    [scopedParteMensualReports, year]
   );
 
   // Consolidated district totals for overview KPIs
@@ -450,6 +598,9 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
   const handleCreateSchool = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSchoolName.trim() || !newSaceCode.trim()) return;
+    if (hasMissingAssistantDistrict) return;
+    const effectiveDistrict: DistrictCode =
+      isTechnicalAssistant && assistantDistrict ? assistantDistrict : newDistrict;
     setActionBusy(true);
     try {
       const batch = writeBatch(db);
@@ -458,7 +609,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
         saceCode: newSaceCode.trim(),
         name: newSchoolName.trim(),
         community: newCommunity.trim() || 'Omoa',
-        district: newDistrict,
+        district: effectiveDistrict,
         levels: newLevels,
         ...(newLevels.includes('prebasica') ? { prebasicaType: newPrebasicaType } : {}),
         ...(newLevels.includes('basica')
@@ -486,10 +637,20 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
         });
       }
       await batch.commit();
+      if (phone) {
+        setSchoolContacts((prev) => ({
+          ...prev,
+          [schoolRef.id]: {
+            schoolId: schoolRef.id,
+            directorPhone: phone,
+            updatedByUid: profile.uid,
+          },
+        }));
+      }
       setNewSchoolName('');
       setNewSaceCode('');
       setNewDirectorPhone('');
-      setNewDistrict('18-B');
+      setNewDistrict(assistantDistrict || '18-B');
       setNewBasicaScope('c1_2_3');
       setNewPrebasicaType('Normal');
       setNewBasicaType('normal');
@@ -506,7 +667,9 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     setEditSchoolName(s.name);
     setEditSaceCode(s.saceCode);
     setEditCommunity(s.community);
-    setEditDistrict(s.district || '');
+    setEditDistrict(
+      isTechnicalAssistant && assistantDistrict ? assistantDistrict : s.district || ''
+    );
     setEditDirectorPhone(schoolContacts[s.id]?.directorPhone || '');
     setEditLevels(s.levels.length > 0 ? s.levels : ['basica']);
     setEditBasicaScope(s.basicaScope || 'c1_2_3');
@@ -520,13 +683,16 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
   const handleUpdateSchool = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingSchoolId || !editSchoolName.trim() || !editSaceCode.trim()) return;
+    if (hasMissingAssistantDistrict) return;
+    const effectiveEditDistrict =
+      isTechnicalAssistant && assistantDistrict ? assistantDistrict : editDistrict;
     setActionBusy(true);
     try {
       await updateDoc(doc(db, 'schools', editingSchoolId), {
         saceCode: editSaceCode.trim(),
         name: editSchoolName.trim(),
         community: editCommunity.trim() || 'Omoa',
-        district: editDistrict ? editDistrict : deleteField(),
+        district: effectiveEditDistrict ? effectiveEditDistrict : deleteField(),
         levels: editLevels,
         prebasicaType: editLevels.includes('prebasica') ? editPrebasicaType : deleteField(),
         basicaScope: editLevels.includes('basica') ? editBasicaScope : deleteField(),
@@ -550,6 +716,14 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
           updatedByUid: profile.uid,
           updatedAt: serverTimestamp(),
         });
+        setSchoolContacts((prev) => ({
+          ...prev,
+          [editingSchoolId]: {
+            schoolId: editingSchoolId,
+            directorPhone: phone,
+            updatedByUid: profile.uid,
+          },
+        }));
       } else if (phone) {
         await setDoc(contactRef, {
           schoolId: editingSchoolId,
@@ -558,6 +732,14 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        setSchoolContacts((prev) => ({
+          ...prev,
+          [editingSchoolId]: {
+            schoolId: editingSchoolId,
+            directorPhone: phone,
+            updatedByUid: profile.uid,
+          },
+        }));
       }
 
       setEditingSchoolId(null);
@@ -656,6 +838,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
   };
 
   const handleApproveRequest = async (req: DirectorRequest) => {
+    if (hasMissingAssistantDistrict) return;
     setActionBusy(true);
     try {
       let targetSchoolId = req.schoolId;
@@ -663,11 +846,15 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       let targetSaceCode = req.proposedSaceCode;
 
       if (req.requestType === 'new_school' || !targetSchoolId) {
+        const resolvedDistrict =
+          isTechnicalAssistant && assistantDistrict
+            ? assistantDistrict
+            : req.proposedDistrict;
         const docRef = await addDoc(collection(db, 'schools'), {
           saceCode: req.proposedSaceCode,
           name: req.proposedSchoolName,
           community: req.proposedCommunity || 'Omoa',
-          ...(req.proposedDistrict ? { district: req.proposedDistrict } : {}),
+          ...(resolvedDistrict ? { district: resolvedDistrict } : {}),
           levels: req.proposedLevels,
           ...(req.proposedLevels.includes('prebasica') && req.proposedPrebasicaType
             ? { prebasicaType: req.proposedPrebasicaType }
@@ -690,7 +877,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
         });
         targetSchoolId = docRef.id;
       } else {
-        const existingSchool = schools.find((s) => s.id === targetSchoolId);
+        const existingSchool = scopedSchools.find((s) => s.id === targetSchoolId);
         if (existingSchool) {
           targetSchoolName = existingSchool.name;
           targetSaceCode = existingSchool.saceCode;
@@ -726,6 +913,14 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
             updatedAt: serverTimestamp(),
           });
         }
+        setSchoolContacts((prev) => ({
+          ...prev,
+          [targetSchoolId]: {
+            schoolId: targetSchoolId,
+            directorPhone: reqPhone,
+            updatedByUid: profile.uid,
+          },
+        }));
       }
 
       await updateDoc(doc(db, 'users', req.uid), {
@@ -741,12 +936,14 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       await updateDoc(doc(db, 'directorRequests', req.uid), {
         status: 'approved',
         schoolId: targetSchoolId,
-        reviewComment: 'Aprobado por Dirección Distrital N° 18-B.',
+        reviewComment: assistantDistrict
+          ? `Aprobado por ${getDistrictLabel(assistantDistrict)}.`
+          : 'Aprobado por Dirección Distrital N° 18-B.',
         updatedAt: serverTimestamp(),
       });
 
       // Keep activity assignments and compliance records synced with newly linked director
-      const affectedActivities = activities.filter((a) =>
+      const affectedActivities = scopedActivities.filter((a) =>
         a.targetSchoolIds.includes(targetSchoolId)
       );
       await Promise.all(
@@ -759,7 +956,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
             })
           )
       );
-      const affectedCompliances = activityCompliances.filter(
+      const affectedCompliances = scopedActivityCompliances.filter(
         (c) => c.schoolId === targetSchoolId && c.directorUid !== req.uid
       );
       await Promise.all(
@@ -890,7 +1087,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
   };
 
   const filteredSchools = useMemo(() => {
-    const byFilters = schools.filter((s) => {
+    const byFilters = scopedSchools.filter((s) => {
       if (schoolDistrictFilter === 'unassigned') {
         if (s.district) return false;
       } else if (schoolDistrictFilter !== 'all' && s.district !== schoolDistrictFilter) {
@@ -910,7 +1107,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
         s.community.toLowerCase().includes(q) ||
         (schoolContacts[s.id]?.directorPhone || '').toLowerCase().includes(q)
     );
-  }, [schools, schoolDistrictFilter, schoolCenterTypeFilter, schoolSearch, schoolContacts]);
+  }, [scopedSchools, schoolDistrictFilter, schoolCenterTypeFilter, schoolSearch, schoolContacts]);
 
   const schoolMatchesDistrict = (
     sch: Pick<School, 'district'> | undefined,
@@ -924,7 +1121,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
   const filteredReviewAnnuals = useMemo(() => {
     return yearAnnuals.filter((r) => {
       if (reviewLevel !== 'all' && r.level !== reviewLevel) return false;
-      const sch = schools.find((s) => s.id === r.schoolId);
+      const sch = scopedSchools.find((s) => s.id === r.schoolId);
       if (!schoolMatchesDistrict(sch, reviewDistrict)) return false;
       if (reviewLevel === 'basica' && reviewBasicaScope !== 'all') {
         if (getBasicaScope(sch) !== reviewBasicaScope) return false;
@@ -935,13 +1132,13 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       if (reviewStatus !== 'all' && r.status !== reviewStatus) return false;
       return true;
     });
-  }, [yearAnnuals, reviewDistrict, reviewLevel, reviewBasicaScope, reviewCenterType, reviewStatus, schools]);
+  }, [yearAnnuals, reviewDistrict, reviewLevel, reviewBasicaScope, reviewCenterType, reviewStatus, scopedSchools]);
 
   const filteredReviewPartes = useMemo(() => {
     return yearPartesMensuales.filter((r) => {
       if (r.month !== reviewMonth) return false;
       if (reviewLevel !== 'all' && r.level !== reviewLevel) return false;
-      const sch = schools.find((s) => s.id === r.schoolId);
+      const sch = scopedSchools.find((s) => s.id === r.schoolId);
       if (!schoolMatchesDistrict(sch, reviewDistrict)) return false;
       if (reviewLevel === 'basica' && reviewBasicaScope !== 'all') {
         if (getBasicaScope(sch) !== reviewBasicaScope) return false;
@@ -952,13 +1149,13 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       if (reviewStatus !== 'all' && r.status !== reviewStatus) return false;
       return true;
     });
-  }, [yearPartesMensuales, reviewMonth, reviewDistrict, reviewLevel, reviewBasicaScope, reviewCenterType, reviewStatus, schools]);
+  }, [yearPartesMensuales, reviewMonth, reviewDistrict, reviewLevel, reviewBasicaScope, reviewCenterType, reviewStatus, scopedSchools]);
 
   const filteredReviewMonthlies = useMemo(() => {
     return yearMonthlies.filter((r) => {
       if (r.month !== reviewMonth) return false;
       if (reviewLevel !== 'all' && r.level !== reviewLevel) return false;
-      const sch = schools.find((s) => s.id === r.schoolId);
+      const sch = scopedSchools.find((s) => s.id === r.schoolId);
       if (!schoolMatchesDistrict(sch, reviewDistrict)) return false;
       if (reviewLevel === 'basica' && reviewBasicaScope !== 'all') {
         if (getBasicaScope(sch) !== reviewBasicaScope) return false;
@@ -969,11 +1166,11 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       if (reviewStatus !== 'all' && r.status !== reviewStatus) return false;
       return true;
     });
-  }, [yearMonthlies, reviewMonth, reviewDistrict, reviewLevel, reviewBasicaScope, reviewCenterType, reviewStatus, schools]);
+  }, [yearMonthlies, reviewMonth, reviewDistrict, reviewLevel, reviewBasicaScope, reviewCenterType, reviewStatus, scopedSchools]);
 
   // Consolidated computation
   const availableConsSchools = useMemo(() => {
-    return schools.filter((s) => {
+    return scopedSchools.filter((s) => {
       if (!schoolMatchesDistrict(s, consDistrict)) return false;
       if (!s.levels.includes(consLevel)) return false;
       if (consLevel === 'basica' && consBasicaScope !== 'c1_2_3') {
@@ -984,17 +1181,17 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       }
       return true;
     });
-  }, [schools, consDistrict, consLevel, consBasicaScope, consCenterType]);
+  }, [scopedSchools, consDistrict, consLevel, consBasicaScope, consCenterType]);
 
   const effectiveConsBasicaScope: BasicaScope | undefined = useMemo(() => {
     if (consLevel !== 'basica') return undefined;
     if (consBasicaScope !== 'c1_2_3') return consBasicaScope;
     if (consSchoolId !== 'all') {
-      const found = schools.find((s) => s.id === consSchoolId);
+      const found = scopedSchools.find((s) => s.id === consSchoolId);
       if (found) return getBasicaScope(found);
     }
     return 'c1_2_3';
-  }, [consLevel, consBasicaScope, consSchoolId, schools]);
+  }, [consLevel, consBasicaScope, consSchoolId, scopedSchools]);
 
   const consolidatedAnnualSubset = useMemo(() => {
     return yearAnnuals.filter((r) => {
@@ -1003,7 +1200,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       if (consScope === 'submitted_and_approved' && r.status !== 'approved' && r.status !== 'submitted')
         return false;
       if (consSector !== 'all' && r.sector !== consSector) return false;
-      const sch = schools.find((s) => s.id === r.schoolId);
+      const sch = scopedSchools.find((s) => s.id === r.schoolId);
       if (!schoolMatchesDistrict(sch, consDistrict)) return false;
       if (consCenterType !== 'all' && !schoolMatchesCenterTypeFilter(sch, consCenterType)) {
         return false;
@@ -1015,7 +1212,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       }
       return true;
     });
-  }, [yearAnnuals, consDistrict, consLevel, consBasicaScope, consCenterType, consScope, consSector, consSchoolId, schools]);
+  }, [yearAnnuals, consDistrict, consLevel, consBasicaScope, consCenterType, consScope, consSector, consSchoolId, scopedSchools]);
 
   const consolidatedParteMensualSubset = useMemo(() => {
     return yearPartesMensuales.filter((r) => {
@@ -1023,7 +1220,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       if (consScope === 'approved_only' && r.status !== 'approved') return false;
       if (consScope === 'submitted_and_approved' && r.status !== 'approved' && r.status !== 'submitted')
         return false;
-      const sch = schools.find((s) => s.id === r.schoolId);
+      const sch = scopedSchools.find((s) => s.id === r.schoolId);
       if (!schoolMatchesDistrict(sch, consDistrict)) return false;
       if (consCenterType !== 'all' && !schoolMatchesCenterTypeFilter(sch, consCenterType)) {
         return false;
@@ -1035,7 +1232,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       }
       return true;
     });
-  }, [yearPartesMensuales, consMonth, consDistrict, consLevel, consBasicaScope, consCenterType, consScope, consSchoolId, schools]);
+  }, [yearPartesMensuales, consMonth, consDistrict, consLevel, consBasicaScope, consCenterType, consScope, consSchoolId, scopedSchools]);
 
   const consolidatedMonthlySubset = useMemo(() => {
     return yearMonthlies.filter((r) => {
@@ -1043,7 +1240,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       if (consScope === 'approved_only' && r.status !== 'approved') return false;
       if (consScope === 'submitted_and_approved' && r.status !== 'approved' && r.status !== 'submitted')
         return false;
-      const sch = schools.find((s) => s.id === r.schoolId);
+      const sch = scopedSchools.find((s) => s.id === r.schoolId);
       if (!schoolMatchesDistrict(sch, consDistrict)) return false;
       if (consCenterType !== 'all' && !schoolMatchesCenterTypeFilter(sch, consCenterType)) {
         return false;
@@ -1055,7 +1252,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       }
       return true;
     });
-  }, [yearMonthlies, consMonth, consDistrict, consLevel, consBasicaScope, consCenterType, consScope, consSchoolId, schools]);
+  }, [yearMonthlies, consMonth, consDistrict, consLevel, consBasicaScope, consCenterType, consScope, consSchoolId, scopedSchools]);
 
   const consSchoolCount =
     consKind === 'annual'
@@ -1066,7 +1263,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
 
   const consSchoolObj: School = useMemo(() => {
     if (consSchoolId !== 'all') {
-      const found = schools.find((s) => s.id === consSchoolId);
+      const found = scopedSchools.find((s) => s.id === consSchoolId);
       if (found) {
         return {
           ...found,
@@ -1106,7 +1303,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
           : 'Dirección Distrital',
       active: true,
     };
-  }, [consSchoolId, schools, consSchoolCount, consDistrict, consLevel, effectiveConsBasicaScope, consCenterType, consSector, profile.uid]);
+  }, [consSchoolId, scopedSchools, consSchoolCount, consDistrict, consLevel, effectiveConsBasicaScope, consCenterType, consSector, profile.uid]);
 
   const consolidatedBasicaData: BasicaAnnualData = useMemo(
     () => aggregateBasicaReports(consolidatedAnnualSubset),
@@ -1134,9 +1331,15 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     <div className="space-y-6">
       <div className="bg-white border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-          <span className="font-semibold text-slate-900">Dirección Distrital N° 18-B, Omoa</span>
+          <span className="font-semibold text-slate-900">
+            {isTechnicalAssistant
+              ? assistantDistrict
+                ? `Asistente Técnico · ${getDistrictLabel(assistantDistrict)}, Omoa`
+                : 'Asistente Técnico · Sin distrito asignado'
+              : 'Dirección Distrital N° 18-B, Omoa'}
+          </span>
           <span aria-hidden="true">·</span>
-          <span>{schools.length} centros registrados</span>
+          <span>{scopedSchools.length} centros registrados</span>
           <span aria-hidden="true">·</span>
           <span>{pendingRequests.length} solicitudes pendientes</span>
         </div>
@@ -1146,14 +1349,16 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
               Fechas límite {year} guardadas
             </span>
           )}
-          <button
-            type="button"
-            onClick={handleOpenDeadlinesModal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 cursor-pointer whitespace-nowrap"
-          >
-            <CalendarClock className="w-3.5 h-3.5 text-blue-700" />
-            Fechas límite de cuadros
-          </button>
+          {!isTechnicalAssistant && (
+            <button
+              type="button"
+              onClick={handleOpenDeadlinesModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 cursor-pointer whitespace-nowrap"
+            >
+              <CalendarClock className="w-3.5 h-3.5 text-blue-700" />
+              Fechas límite de cuadros
+            </button>
+          )}
           <div className="flex items-center gap-2">
             <label className="text-xs text-slate-600">Año Lectivo:</label>
             <select
@@ -1173,6 +1378,22 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
           </div>
         </div>
       </div>
+
+      {hasMissingAssistantDistrict && (
+        <div className="bg-amber-50 border border-amber-300 px-5 py-4 flex items-start gap-3 text-xs text-amber-950">
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              Tu cuenta de Asistente Técnico aún no tiene un distrito escolar asignado.
+            </p>
+            <p className="text-amber-900">
+              Solicita al Administrador Distrital que te asigne el Distrito 18 o Distrito 18-B en
+              Usuarios y Asistentes para habilitar el acceso a los centros educativos, reportes y
+              actividades de tu distrito.
+            </p>
+          </div>
+        </div>
+      )}
 
       {showDeadlinesModal && (
         <div
@@ -1365,35 +1586,35 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
         <div className="space-y-6">
           <ReportComplianceByLevelChart
             year={year}
-            schools={schools}
-            parteMensualReports={parteMensualReports}
-            monthlyReports={monthlyReports}
-            annualReports={annualReports}
+            schools={scopedSchools}
+            parteMensualReports={scopedParteMensualReports}
+            monthlyReports={scopedMonthlyReports}
+            annualReports={scopedAnnualReports}
             onOpenReviews={() => onSectionChange?.('reviews')}
           />
 
           <ActivityComplianceChart
             year={year}
-            schools={schools}
-            activities={activities}
-            compliances={activityCompliances}
+            schools={scopedSchools}
+            activities={scopedActivities}
+            compliances={scopedActivityCompliances}
             deadlines={districtDeadlines}
-            parteMensualReports={parteMensualReports}
-            monthlyReports={monthlyReports}
-            annualReports={annualReports}
+            parteMensualReports={scopedParteMensualReports}
+            monthlyReports={scopedMonthlyReports}
+            annualReports={scopedAnnualReports}
             onOpenCompliance={() => onSectionChange?.('activities')}
           />
 
           <DistrictEnrollmentChart
             year={year}
-            parteMensualReports={parteMensualReports}
+            parteMensualReports={scopedParteMensualReports}
           />
 
           <MonthlyComplianceWidget
             year={year}
-            schools={schools}
-            parteMensualReports={parteMensualReports}
-            monthlyReports={monthlyReports}
+            schools={scopedSchools}
+            parteMensualReports={scopedParteMensualReports}
+            monthlyReports={scopedMonthlyReports}
             onInspectParteMensual={(rep) => {
               setReviewKind('parteMensual');
               setReviewMonth(rep.month);
@@ -1436,14 +1657,16 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
-                  {schools.length === 0 ? (
+                  {scopedSchools.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
-                        Aún no hay centros educativos registrados. Regístralos en &ldquo;Centros y Directores&rdquo; o aprueba las solicitudes entrantes.
+                        {hasMissingAssistantDistrict
+                          ? 'Sin centros disponibles hasta que el Administrador Distrital te asigne un distrito.'
+                          : 'Aún no hay centros educativos registrados. Regístralos en "Centros y Directores" o aprueba las solicitudes entrantes.'}
                       </td>
                     </tr>
                   ) : (
-                    schools.map((s) => (
+                    scopedSchools.map((s) => (
                       <tr key={s.id} className="hover:bg-slate-50">
                         <td className="px-4 py-2.5 font-mono text-slate-700">{s.saceCode}</td>
                         <td className="px-4 py-2.5 font-medium text-slate-900">{s.name}</td>
@@ -1483,7 +1706,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
             <div className="bg-white border border-slate-200 p-5 space-y-1">
               <p className="text-xs text-slate-500">Centros Educativos</p>
               <p className="font-mono text-2xl font-bold text-slate-900 tabular-nums">
-                {schools.length}
+                {scopedSchools.length}
               </p>
               <p className="text-xs text-slate-500">
                 {pendingRequests.length} directores por aprobar
@@ -1520,10 +1743,11 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       {activeSection === 'statisticalReports' && (
         <StatisticalReportsExplorer
           year={year}
-          schools={schools}
-          parteMensualReports={parteMensualReports}
-          monthlyReports={monthlyReports}
-          annualReports={annualReports}
+          schools={scopedSchools}
+          parteMensualReports={scopedParteMensualReports}
+          monthlyReports={scopedMonthlyReports}
+          annualReports={scopedAnnualReports}
+          lockedDistrict={assistantDistrict}
           onInspectParteMensual={(rep) => {
             setReviewKind('parteMensual');
             setReviewMonth(rep.month);
@@ -1682,21 +1906,28 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
               </h2>
               <div className="flex flex-wrap items-center gap-3">
                 <select
+                  disabled={Boolean(assistantDistrict)}
                   value={schoolDistrictFilter}
                   onChange={(e) =>
                     setSchoolDistrictFilter(
                       e.target.value as 'all' | DistrictCode | 'unassigned'
                     )
                   }
-                  className="px-2.5 py-1.5 text-xs border border-slate-300 bg-white"
+                  className="px-2.5 py-1.5 text-xs border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
                 >
-                  <option value="all">Todos los distritos</option>
-                  {DISTRICT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                  <option value="unassigned">Sin distrito asignado</option>
+                  {assistantDistrict ? (
+                    <option value={assistantDistrict}>{getDistrictLabel(assistantDistrict)}</option>
+                  ) : (
+                    <>
+                      <option value="all">Todos los distritos</option>
+                      {DISTRICT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      <option value="unassigned">Sin distrito asignado</option>
+                    </>
+                  )}
                 </select>
                 <select
                   value={schoolCenterTypeFilter}
@@ -1800,15 +2031,20 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     Distrito
                   </label>
                   <select
+                    disabled={Boolean(assistantDistrict)}
                     value={newDistrict}
                     onChange={(e) => setNewDistrict(e.target.value as DistrictCode)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 bg-white"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
                   >
-                    {DISTRICT_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
+                    {assistantDistrict ? (
+                      <option value={assistantDistrict}>{getDistrictLabel(assistantDistrict)}</option>
+                    ) : (
+                      DISTRICT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
                 <div>
@@ -2003,16 +2239,23 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     Distrito
                   </label>
                   <select
+                    disabled={Boolean(assistantDistrict)}
                     value={editDistrict}
                     onChange={(e) => setEditDistrict(e.target.value as DistrictCode | '')}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 bg-white"
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
                   >
-                    <option value="">Sin distrito asignado</option>
-                    {DISTRICT_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
+                    {assistantDistrict ? (
+                      <option value={assistantDistrict}>{getDistrictLabel(assistantDistrict)}</option>
+                    ) : (
+                      <>
+                        <option value="">Sin distrito asignado</option>
+                        {DISTRICT_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </>
+                    )}
                   </select>
                 </div>
                 <div>
@@ -2210,18 +2453,20 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                               <Pencil className="w-3 h-3" />
                               Editar
                             </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() => {
-                                setDeletingSchool(s);
-                                setDeleteSchoolReportsToo(false);
-                              }}
-                              className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:underline cursor-pointer disabled:opacity-50"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Eliminar
-                            </button>
+                            {!isTechnicalAssistant && (
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => {
+                                  setDeletingSchool(s);
+                                  setDeleteSchoolReportsToo(false);
+                                }}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-red-700 hover:underline cursor-pointer disabled:opacity-50"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Eliminar
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -2235,7 +2480,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       )}
 
       {/* SECTION 2B: USERS, BULK PROVISIONING & ASISTENTES TÉCNICOS */}
-      {activeSection === 'users' && (
+      {activeSection === 'users' && !isTechnicalAssistant && (
         <AdminUsersSection
           currentProfile={profile}
           users={users}
@@ -2310,20 +2555,27 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                 </select>
               )}
               <select
+                disabled={Boolean(assistantDistrict)}
                 value={reviewDistrict}
                 onChange={(e) =>
                   setReviewDistrict(e.target.value as 'all' | DistrictCode | 'unassigned')
                 }
                 aria-label="Filtrar por distrito escolar"
-                className="px-2.5 py-1.5 border border-slate-300 bg-white"
+                className="px-2.5 py-1.5 border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
               >
-                <option value="all">Todos los distritos</option>
-                {DISTRICT_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-                <option value="unassigned">Sin distrito asignado</option>
+                {assistantDistrict ? (
+                  <option value={assistantDistrict}>{getDistrictLabel(assistantDistrict)}</option>
+                ) : (
+                  <>
+                    <option value="all">Todos los distritos</option>
+                    {DISTRICT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    <option value="unassigned">Sin distrito asignado</option>
+                  </>
+                )}
               </select>
               <select
                 value={reviewLevel}
@@ -2411,20 +2663,20 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     {inspectingAnnual
                       ? `${inspectingAnnual.schoolName} · Anual ${getSchoolLevelLabel(
                           inspectingAnnual.level,
-                          schools.find((s) => s.id === inspectingAnnual.schoolId)
+                          scopedSchools.find((s) => s.id === inspectingAnnual.schoolId)
                         )}`
                       : inspectingParteMensual
                       ? `${inspectingParteMensual.schoolName} · Parte Mensual ${
                           MONTHS.find((m) => m.value === inspectingParteMensual.month)?.label
                         } ${getSchoolLevelLabel(
                           inspectingParteMensual.level,
-                          schools.find((s) => s.id === inspectingParteMensual.schoolId)
+                          scopedSchools.find((s) => s.id === inspectingParteMensual.schoolId)
                         )}`
                       : `${inspectingMonthly?.schoolName} · ${
                           MONTHS.find((m) => m.value === inspectingMonthly?.month)?.label
                         } ${getSchoolLevelLabel(
                           inspectingMonthly!.level,
-                          schools.find((s) => s.id === inspectingMonthly!.schoolId)
+                          scopedSchools.find((s) => s.id === inspectingMonthly!.schoolId)
                         )}`}
                   </h3>
                 </div>
@@ -2480,7 +2732,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
               )}
 
               {inspectingAnnual && (() => {
-                const matchedSchool = schools.find((s) => s.id === inspectingAnnual.schoolId);
+                const matchedSchool = scopedSchools.find((s) => s.id === inspectingAnnual.schoolId);
                 const resolvedSchool: School = matchedSchool
                   ? {
                       ...matchedSchool,
@@ -2514,7 +2766,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                         reviewMode
                         prefetchedReport={inspectingAnnual}
                         prefetchedLoaded
-                        prefetchedParteMensualReports={parteMensualReports}
+                        prefetchedParteMensualReports={scopedParteMensualReports}
                       />
                     )}
                     {inspectingAnnual.level === 'media' && (
@@ -2527,7 +2779,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                         reviewMode
                         prefetchedReport={inspectingAnnual}
                         prefetchedLoaded
-                        prefetchedParteMensualReports={parteMensualReports}
+                        prefetchedParteMensualReports={scopedParteMensualReports}
                       />
                     )}
                     {inspectingAnnual.level === 'prebasica' && (
@@ -2540,7 +2792,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                         reviewMode
                         prefetchedReport={inspectingAnnual}
                         prefetchedLoaded
-                        prefetchedParteMensualReports={parteMensualReports}
+                        prefetchedParteMensualReports={scopedParteMensualReports}
                       />
                     )}
                   </>
@@ -2548,7 +2800,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
               })()}
 
               {inspectingParteMensual && (() => {
-                const matchedSchool = schools.find(
+                const matchedSchool = scopedSchools.find(
                   (s) => s.id === inspectingParteMensual.schoolId
                 );
                 const resolvedSchool: School = matchedSchool
@@ -2591,13 +2843,13 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     reviewMode
                     prefetchedReport={inspectingParteMensual}
                     prefetchedLoaded
-                    prefetchedParteMensualReports={parteMensualReports}
+                    prefetchedParteMensualReports={scopedParteMensualReports}
                   />
                 );
               })()}
 
               {inspectingMonthly && (() => {
-                const matchedSchool = schools.find((s) => s.id === inspectingMonthly.schoolId);
+                const matchedSchool = scopedSchools.find((s) => s.id === inspectingMonthly.schoolId);
                 const resolvedSchool: School = matchedSchool
                   ? {
                       ...matchedSchool,
@@ -2731,7 +2983,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     </tr>
                   ) : (
                     filteredReviewAnnuals.map((rep) => {
-                      const sch = schools.find((s) => s.id === rep.schoolId);
+                      const sch = scopedSchools.find((s) => s.id === rep.schoolId);
                       const typeSummary = sch ? getSchoolCenterTypesSummary(sch) : '';
                       return (
                         <tr key={rep.id} className="hover:bg-slate-50">
@@ -2778,7 +3030,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     </tr>
                   ) : (
                     filteredReviewPartes.map((rep) => {
-                      const sch = schools.find((s) => s.id === rep.schoolId);
+                      const sch = scopedSchools.find((s) => s.id === rep.schoolId);
                       const typeSummary = sch ? getSchoolCenterTypesSummary(sch) : '';
                       return (
                         <tr key={rep.id} className="hover:bg-slate-50">
@@ -2824,7 +3076,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                   </tr>
                 ) : (
                   filteredReviewMonthlies.map((rep) => {
-                    const sch = schools.find((s) => s.id === rep.schoolId);
+                    const sch = scopedSchools.find((s) => s.id === rep.schoolId);
                     const typeSummary = sch ? getSchoolCenterTypesSummary(sch) : '';
                     return (
                     <tr key={rep.id} className="hover:bg-slate-50">
@@ -2880,13 +3132,14 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
         <AdminSchoolReportUpload
           year={year}
           profile={profile}
-          schools={schools}
-          parteMensualReports={parteMensualReports}
-          monthlyReports={monthlyReports}
-          annualReports={annualReports}
+          schools={scopedSchools}
+          parteMensualReports={scopedParteMensualReports}
+          monthlyReports={scopedMonthlyReports}
+          annualReports={scopedAnnualReports}
           reportsLoaded={
             yearReportsLoaded.parte && yearReportsLoaded.monthly && yearReportsLoaded.annual
           }
+          lockedDistrict={assistantDistrict}
           onGoToSchools={() => onSectionChange?.('schools')}
         />
       )}
@@ -2895,15 +3148,17 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       {activeSection === 'activities' && (
         <ActivityComplianceAdmin
           year={year}
-          schools={schools}
+          schools={scopedSchools}
           users={users}
           profile={profile}
-          activities={activities}
-          compliances={activityCompliances}
+          activities={scopedActivities}
+          compliances={scopedActivityCompliances}
           deadlines={districtDeadlines}
-          parteMensualReports={parteMensualReports}
-          monthlyReports={monthlyReports}
-          annualReports={annualReports}
+          parteMensualReports={scopedParteMensualReports}
+          monthlyReports={scopedMonthlyReports}
+          annualReports={scopedAnnualReports}
+          lockedDistrict={assistantDistrict}
+          isTechnicalAssistant={isTechnicalAssistant}
           onDeadlinesSaved={() => setDlSavedBanner(true)}
           onOpenReview={(target) => {
             setReviewKind(target.kind);
@@ -2915,7 +3170,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
 
             if (target.schoolId) {
               if (target.kind === 'parteMensual') {
-                const candidates = parteMensualReports.filter(
+                const candidates = scopedParteMensualReports.filter(
                   (r) =>
                     r.year === year &&
                     r.schoolId === target.schoolId &&
@@ -2928,7 +3183,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                 setInspectingAnnual(null);
                 setReturnComment(match?.reviewComment || '');
               } else if (target.kind === 'monthly') {
-                const candidates = monthlyReports.filter(
+                const candidates = scopedMonthlyReports.filter(
                   (r) =>
                     r.year === year &&
                     r.schoolId === target.schoolId &&
@@ -2941,7 +3196,7 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                 setInspectingAnnual(null);
                 setReturnComment(match?.reviewComment || '');
               } else {
-                const candidates = annualReports.filter(
+                const candidates = scopedAnnualReports.filter(
                   (r) => r.year === year && r.schoolId === target.schoolId
                 );
                 const match =
@@ -2969,7 +3224,9 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="font-display text-base font-bold text-slate-900">
-                  Generador de Cuadros Consolidados del Distrito N° 18-B
+                  {assistantDistrict
+                    ? `Generador de Cuadros Consolidados · ${getDistrictLabel(assistantDistrict)}`
+                    : 'Generador de Cuadros Consolidados del Distrito N° 18-B'}
                 </h2>
                 <p className="text-xs text-slate-600">
                   Suma automáticamente las estadísticas de los centros filtrados y genera el archivo oficial en Excel (.xlsx) y PDF.
@@ -3012,20 +3269,27 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
               <div>
                 <label className="block font-medium text-slate-700 mb-1">Distrito Escolar</label>
                 <select
+                  disabled={Boolean(assistantDistrict)}
                   value={consDistrict}
                   onChange={(e) => {
                     setConsDistrict(e.target.value as 'all' | DistrictCode | 'unassigned');
                     setConsSchoolId('all');
                   }}
-                  className="w-full px-2.5 py-2 border border-slate-300 bg-white"
+                  className="w-full px-2.5 py-2 border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
                 >
-                  <option value="all">Todos los distritos</option>
-                  {DISTRICT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                  <option value="unassigned">Sin distrito asignado</option>
+                  {assistantDistrict ? (
+                    <option value={assistantDistrict}>{getDistrictLabel(assistantDistrict)}</option>
+                  ) : (
+                    <>
+                      <option value="all">Todos los distritos</option>
+                      {DISTRICT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                      <option value="unassigned">Sin distrito asignado</option>
+                    </>
+                  )}
                 </select>
               </div>
 

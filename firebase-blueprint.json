@@ -9,6 +9,7 @@
         "email": { "type": "string", "format": "email", "maxLength": 254 },
         "displayName": { "type": "string", "maxLength": 160 },
         "position": { "type": "string", "enum": ["administrador", "asistente_tecnico"], "description": "Cargo administrativo en la Dirección Distrital." },
+        "assignedDistrict": { "type": "string", "enum": ["18", "18-B"], "description": "Distrito asignado al asistente técnico (18 o 18-B)." },
         "addedBy": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -48,6 +49,7 @@
         "dni": { "type": "string", "maxLength": 30 },
         "role": { "type": "string", "enum": ["pending", "director", "admin"] },
         "adminPosition": { "type": "string", "enum": ["administrador", "asistente_tecnico"], "description": "Subtipo o cargo para usuarios con rol administrador." },
+        "assignedDistrict": { "type": "string", "enum": ["18", "18-B"], "description": "Distrito asignado al asistente técnico (18 o 18-B)." },
         "needsOnboarding": { "type": "boolean", "description": "Indica si una cuenta pre-creada por el administrador debe completar sus datos al primer ingreso." },
         "schoolId": { "type": "string", "maxLength": 128 },
         "schoolName": { "type": "string", "maxLength": 200 },

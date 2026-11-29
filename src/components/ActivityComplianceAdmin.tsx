@@ -53,6 +53,7 @@ import {
   getActivityDeadlineInfo,
   getBasicaScope,
   getDefaultParcial,
+  getDistrictLabel,
   getParcialLabel,
   getTodayIsoDate,
   normalizeDueTime,
@@ -71,6 +72,8 @@ interface ActivityComplianceAdminProps {
   parteMensualReports?: ParteMensualReport[];
   monthlyReports?: MonthlyReport[];
   annualReports?: AnnualReport[];
+  lockedDistrict?: DistrictCode | null;
+  isTechnicalAssistant?: boolean;
   onDeadlinesSaved?: () => void;
   onOpenReview?: (target: {
     kind: 'annual' | 'parteMensual' | 'monthly';
@@ -103,12 +106,16 @@ export function ActivityComplianceAdmin({
   parteMensualReports = [],
   monthlyReports = [],
   annualReports = [],
+  lockedDistrict = null,
+  isTechnicalAssistant = false,
   onDeadlinesSaved,
   onOpenReview,
 }: ActivityComplianceAdminProps) {
   const [activeTab, setActiveTab] = useState<ComplianceAdminTab>('activities');
   const [selectedParcial, setSelectedParcial] = useState<ParcialNumber>(getDefaultParcial());
-  const [districtFilter, setDistrictFilter] = useState<'all' | DistrictCode | 'unassigned'>('all');
+  const [districtFilter, setDistrictFilter] = useState<'all' | DistrictCode | 'unassigned'>(
+    lockedDistrict ?? 'all'
+  );
   const [groupFilter, setGroupFilter] = useState<'all' | SchoolComplianceGroupKey>('all');
   const [statusFilter, setStatusFilter] = useState<MatrixFilterStatus>('all');
   const [search, setSearch] = useState('');
@@ -117,6 +124,19 @@ export function ActivityComplianceAdmin({
   const lastSyncSigRef = useRef<string>('');
 
   useEffect(() => {
+    if (lockedDistrict) {
+      setDistrictFilter(lockedDistrict);
+    }
+  }, [lockedDistrict]);
+
+  useEffect(() => {
+    if (isTechnicalAssistant && activeTab === 'deadlines') {
+      setActiveTab('activities');
+    }
+  }, [isTechnicalAssistant, activeTab]);
+
+  useEffect(() => {
+    if (isTechnicalAssistant) return;
     if (activities.length === 0 || schools.length === 0) return;
     const sig = `${activities.length}_${compliances.length}_${schools.map((s) => `${s.id}:${s.directorUid}`).join('|')}_${users.filter((u) => u.role === 'director').map((u) => `${u.uid}:${u.schoolId}`).join('|')}`;
     if (sig === lastSyncSigRef.current) return;
@@ -125,7 +145,7 @@ export function ActivityComplianceAdmin({
     syncDirectorLinksForActivities(activities, compliances, schools, users, profile.uid).catch(
       (err) => console.error('Error syncing director links:', err)
     );
-  }, [activities, compliances, schools, users, profile.uid]);
+  }, [isTechnicalAssistant, activities, compliances, schools, users, profile.uid]);
 
   // Create / Edit Activity Modal State
   const [modalOpen, setModalOpen] = useState(false);
@@ -161,6 +181,16 @@ export function ActivityComplianceAdmin({
         .sort((a, b) => a.saceCode.localeCompare(b.saceCode, 'es')),
     [schools]
   );
+
+  const activeSchoolIdSet = useMemo(
+    () => new Set(activeSchools.map((s) => s.id)),
+    [activeSchools]
+  );
+
+  const canEditActivity = (act: DistrictActivity): boolean =>
+    !isTechnicalAssistant ||
+    (act.createdByUid === profile.uid &&
+      act.targetSchoolIds.every((id) => activeSchoolIdSet.has(id)));
 
   const hasBasicaC3OnlySchools = useMemo(
     () => activeSchools.some((s) => s.levels.includes('basica') && getBasicaScope(s) === 'c3'),
@@ -718,22 +748,24 @@ export function ActivityComplianceAdmin({
             <ClipboardCheck className="w-3.5 h-3.5" />
             Actividades y Evidencias
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('deadlines')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium border-b-2 -mb-px cursor-pointer whitespace-nowrap transition-colors ${
-              activeTab === 'deadlines'
-                ? 'border-blue-700 text-blue-800 bg-white'
-                : 'border-transparent text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <CalendarClock className="w-3.5 h-3.5" />
-            Fechas de Entrega (Partes Mensuales)
-          </button>
+          {!isTechnicalAssistant && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('deadlines')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium border-b-2 -mb-px cursor-pointer whitespace-nowrap transition-colors ${
+                activeTab === 'deadlines'
+                  ? 'border-blue-700 text-blue-800 bg-white'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <CalendarClock className="w-3.5 h-3.5" />
+              Fechas de Entrega (Partes Mensuales)
+            </button>
+          )}
         </div>
       </div>
 
-      {activeTab === 'deadlines' ? (
+      {activeTab === 'deadlines' && !isTechnicalAssistant ? (
         <DistrictDeadlinesSection
           year={year}
           adminUid={profile.uid}
@@ -818,19 +850,26 @@ export function ActivityComplianceAdmin({
               </label>
               <select
                 id="matrix-district-filter"
+                disabled={Boolean(lockedDistrict)}
                 value={districtFilter}
                 onChange={(e) =>
                   setDistrictFilter(e.target.value as 'all' | DistrictCode | 'unassigned')
                 }
-                className="px-2.5 py-1.5 text-xs border border-slate-300 bg-white"
+                className="px-2.5 py-1.5 text-xs border border-slate-300 bg-white disabled:bg-slate-100 disabled:text-slate-700 disabled:cursor-not-allowed"
               >
-                <option value="all">Todos los distritos</option>
-                {DISTRICT_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-                <option value="unassigned">Sin distrito asignado</option>
+                {lockedDistrict ? (
+                  <option value={lockedDistrict}>{getDistrictLabel(lockedDistrict)}</option>
+                ) : (
+                  <>
+                    <option value="all">Todos los distritos</option>
+                    {DISTRICT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    <option value="unassigned">Sin distrito asignado</option>
+                  </>
+                )}
               </select>
             </div>
 
@@ -913,7 +952,9 @@ export function ActivityComplianceAdmin({
                 Sin actividades ni entregas programadas en {getParcialLabel(selectedParcial)} {year}
               </p>
               <p className="text-xs text-slate-500">
-                Crea una actividad o configura una fecha límite en la pestaña &ldquo;Fechas de Entrega&rdquo; para generar columnas automáticas en este tablero.
+                {isTechnicalAssistant
+                  ? 'Crea una actividad para comenzar el seguimiento de evidencias en este parcial.'
+                  : 'Crea una actividad o configura una fecha límite en la pestaña "Fechas de Entrega" para generar columnas automáticas en este tablero.'}
               </p>
             </div>
             <button
@@ -990,14 +1031,16 @@ export function ActivityComplianceAdmin({
                             >
                               <Eye className="w-3 h-3" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setActiveTab('deadlines')}
-                              title="Configurar fecha de entrega"
-                              className="p-1 text-blue-200 hover:text-white hover:bg-blue-800/60 cursor-pointer"
-                            >
-                              <CalendarClock className="w-3 h-3" />
-                            </button>
+                            {!isTechnicalAssistant && (
+                              <button
+                                type="button"
+                                onClick={() => setActiveTab('deadlines')}
+                                title="Configurar fecha de entrega"
+                                className="p-1 text-blue-200 hover:text-white hover:bg-blue-800/60 cursor-pointer"
+                              >
+                                <CalendarClock className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       </th>
@@ -1050,14 +1093,16 @@ export function ActivityComplianceAdmin({
                             >
                               <Eye className="w-3 h-3" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(act)}
-                              title="Editar actividad"
-                              className="p-1 text-blue-200 hover:text-white hover:bg-blue-800/60 cursor-pointer"
-                            >
-                              <Pencil className="w-3 h-3" />
-                            </button>
+                            {canEditActivity(act) && (
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(act)}
+                                title="Editar actividad"
+                                className="p-1 text-blue-200 hover:text-white hover:bg-blue-800/60 cursor-pointer"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       </th>

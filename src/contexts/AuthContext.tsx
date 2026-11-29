@@ -13,9 +13,11 @@ import {
   getDoc,
   getDocFromServer,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isFirestoreQuotaError, OperationType } from '../firebase';
@@ -126,9 +128,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
+    let currentUid: string | null = null;
     const unsubAuth = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
       if (!user) {
+        currentUid = null;
+        setFirebaseUser(null);
         setProfile(null);
         setDirectorRequest(null);
         setSchools([]);
@@ -137,6 +141,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      if (currentUid === user.uid) {
+        return;
+      }
+
+      currentUid = user.uid;
+      setFirebaseUser(user);
       setAuthError(null);
       setLoading(true);
     });
@@ -148,6 +158,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!firebaseUser) return;
 
     let active = true;
+    let hasLoadedProfile = false;
     let bootstrapAttempted = false;
     const userPath = `users/${firebaseUser.uid}`;
     const userRef = doc(db, 'users', firebaseUser.uid);
@@ -161,33 +172,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!active) return;
 
         if (!snap.exists()) {
-          if (snap.metadata.fromCache) {
-            try {
-              const serverSnap = await getDocFromServer(userRef);
-              if (!active) return;
-              if (serverSnap.exists()) {
-                const serverData = serverSnap.data() as UserProfile;
-                setProfile(serverData);
-                setIsAdminMember(
-                  isPrimaryUser ||
-                    serverData.role === 'admin' ||
-                    serverData.adminPosition === 'asistente_tecnico'
-                );
-                setLoading(false);
-                return;
-              }
-            } catch (serverErr) {
-              if (!active) return;
-              if (isFirestoreQuotaError(serverErr)) {
-                await signOut(auth).catch(() => {});
-                setProfile(null);
-                setIsAdminMember(false);
-                setAuthError(QUOTA_ERROR_MESSAGE);
-                setLoading(false);
-                return;
-              }
-              // Fall through to normal missing-doc handling if server also confirms missing
+          try {
+            const serverSnap = await getDocFromServer(userRef);
+            if (!active) return;
+            if (serverSnap.exists()) {
+              const serverData = serverSnap.data() as UserProfile;
+              hasLoadedProfile = true;
+              setProfile(serverData);
+              setIsAdminMember(
+                isPrimaryUser ||
+                  serverData.role === 'admin' ||
+                  serverData.adminPosition === 'asistente_tecnico'
+              );
+              setLoading(false);
+              return;
             }
+          } catch (serverErr) {
+            if (!active) return;
+            if (isFirestoreQuotaError(serverErr)) {
+              await signOut(auth).catch(() => {});
+              setProfile(null);
+              setIsAdminMember(false);
+              setAuthError(QUOTA_ERROR_MESSAGE);
+              setLoading(false);
+              return;
+            }
+            if (hasLoadedProfile) {
+              // Transient network/offline error while already signed in: keep active session
+              return;
+            }
+            await signOut(auth).catch(() => {});
+            if (!active) return;
+            setProfile(null);
+            setIsAdminMember(false);
+            setAuthError(
+              'No se pudo verificar tu perfil por un problema de conexión con el servidor. Intenta de nuevo en unos segundos.'
+            );
+            setLoading(false);
+            return;
           }
 
           if (bootstrapAttempted) return;
@@ -195,14 +217,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
           try {
             let hasAdminDoc = false;
-            let adminDocData: { position?: AdminPosition } | null = null;
+            let adminDocData: { position?: AdminPosition; assignedDistrict?: DistrictCode } | null = null;
 
             if (!isPrimaryUser) {
-              const adminSnap = await getDoc(adminRef);
+              const adminSnap = await getDocFromServer(adminRef);
               if (!active) return;
               hasAdminDoc = adminSnap.exists();
               adminDocData = hasAdminDoc
-                ? (adminSnap.data() as { position?: AdminPosition })
+                ? (adminSnap.data() as { position?: AdminPosition; assignedDistrict?: DistrictCode })
                 : null;
             }
 
@@ -223,6 +245,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               : adminDocData?.position === 'asistente_tecnico'
               ? 'asistente_tecnico'
               : 'administrador';
+            const resolvedAssignedDistrict: DistrictCode | undefined =
+              resolvedAdminPosition === 'asistente_tecnico' &&
+              (adminDocData?.assignedDistrict === '18' || adminDocData?.assignedDistrict === '18-B')
+                ? adminDocData.assignedDistrict
+                : undefined;
 
             setIsAdminMember(true);
             await setDoc(userRef, {
@@ -236,6 +263,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               dni: isPrimaryUser ? PRIMARY_ADMIN_USERNAME : '',
               role: 'admin',
               adminPosition: resolvedAdminPosition,
+              ...(resolvedAssignedDistrict ? { assignedDistrict: resolvedAssignedDistrict } : {}),
               needsOnboarding: false,
               schoolId: '',
               schoolName: '',
@@ -262,6 +290,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               setProfile(null);
               setIsAdminMember(false);
               setAuthError(QUOTA_ERROR_MESSAGE);
+            } else if (hasLoadedProfile) {
+              return;
             } else {
               handleFirestoreError(err, OperationType.WRITE, userPath);
             }
@@ -271,6 +301,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         const userData = snap.data() as UserProfile;
+        hasLoadedProfile = true;
         if (
           isPrimaryUser &&
           (userData.role !== 'admin' || userData.needsOnboarding === true) &&
@@ -289,11 +320,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        setProfile(userData);
+        let effectiveProfile: UserProfile = userData;
+        if (
+          !isPrimaryUser &&
+          userData.role === 'admin' &&
+          userData.adminPosition === 'asistente_tecnico' &&
+          !userData.assignedDistrict
+        ) {
+          try {
+            const adminSnap = await getDocFromServer(adminRef);
+            if (!active) return;
+            const adminData = adminSnap.exists()
+              ? (adminSnap.data() as { assignedDistrict?: DistrictCode })
+              : null;
+            if (
+              adminData?.assignedDistrict === '18' ||
+              adminData?.assignedDistrict === '18-B'
+            ) {
+              effectiveProfile = {
+                ...userData,
+                assignedDistrict: adminData.assignedDistrict,
+              };
+            }
+          } catch {
+            // Non-blocking fallback
+          }
+        }
+
+        setProfile(effectiveProfile);
         setIsAdminMember(
           isPrimaryUser ||
-            userData.role === 'admin' ||
-            userData.adminPosition === 'asistente_tecnico'
+            effectiveProfile.role === 'admin' ||
+            effectiveProfile.adminPosition === 'asistente_tecnico'
         );
         setLoading(false);
       },
@@ -348,6 +406,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       Boolean(profile.schoolId) &&
       !profile.needsOnboarding;
 
+    const isPrimaryUser =
+      (firebaseUser.email || '').toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase();
+    const isTechnicalAssistantUser =
+      isAdminUser && !isPrimaryUser && profile.adminPosition === 'asistente_tecnico';
+    const assistantDistrict =
+      isTechnicalAssistantUser &&
+      (profile.assignedDistrict === '18' || profile.assignedDistrict === '18-B')
+        ? profile.assignedDistrict
+        : null;
+
     let unsubSchools: (() => void) | undefined;
     if (isAssignedActiveDirector) {
       const singleSchoolPath = `schools/${profile.schoolId}`;
@@ -368,6 +436,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           handleFirestoreError(error, OperationType.GET, singleSchoolPath);
         }
       );
+    } else if (isTechnicalAssistantUser) {
+      if (assistantDistrict) {
+        const schoolsPath = `schools?district=${assistantDistrict}`;
+        unsubSchools = onSnapshot(
+          query(collection(db, 'schools'), where('district', '==', assistantDistrict)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => ({ id: d.id, ...(d.data() as Omit<School, 'id'>) }))
+              .sort((a, b) => a.name.localeCompare(b.name));
+            setSchools(list);
+          },
+          (error) => {
+            if (isFirestoreQuotaError(error)) {
+              setAuthError(QUOTA_ERROR_MESSAGE);
+              return;
+            }
+            handleFirestoreError(error, OperationType.LIST, schoolsPath);
+          }
+        );
+      } else {
+        setSchools([]);
+      }
     } else {
       const schoolsPath = 'schools';
       unsubSchools = onSnapshot(
@@ -398,6 +488,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     profile?.schoolId,
     profile?.needsOnboarding,
     profile?.adminPosition,
+    profile?.assignedDistrict,
     isAdminMember,
   ]);
 

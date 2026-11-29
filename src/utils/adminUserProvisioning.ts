@@ -18,6 +18,7 @@ import { db, resolvedFirebaseConfig } from '../firebase';
 import type {
   AdminPosition,
   DistrictActivity,
+  DistrictCode,
   School,
   UserProfile,
 } from '../types/sace';
@@ -35,6 +36,7 @@ export interface BulkUserDraftRow {
   password?: string; // Contraseña específica de la fila (opcional si hay contraseña predeterminada)
   displayName: string;
   dni: string;
+  assignedDistrict?: DistrictCode;
   schoolName: string;
   community: string;
 }
@@ -194,6 +196,7 @@ export async function createSingleAdminOrAssistantAccount(params: {
   displayName: string;
   dni: string;
   position: AdminPosition;
+  assignedDistrict?: DistrictCode;
   adminUid: string;
 }): Promise<{ uid: string; email: string; storedCode: string }> {
   const resolved = resolveLoginIdentifierToAuth(params.identifier, 'asistente_tecnico');
@@ -207,7 +210,18 @@ export async function createSingleAdminOrAssistantAccount(params: {
   if (cleanName.length < 2) {
     throw new Error('Ingresa el nombre completo.');
   }
+  if (
+    params.position === 'asistente_tecnico' &&
+    params.assignedDistrict !== '18' &&
+    params.assignedDistrict !== '18-B'
+  ) {
+    throw new Error('Selecciona el distrito asignado (Distrito 18 o Distrito 18-B) para el Asistente Técnico.');
+  }
   const cleanDni = params.dni.trim().slice(0, 30);
+  const districtField =
+    params.position === 'asistente_tecnico' && params.assignedDistrict
+      ? { assignedDistrict: params.assignedDistrict }
+      : {};
 
   let createdAuth: { uid: string; email: string };
   try {
@@ -226,6 +240,7 @@ export async function createSingleAdminOrAssistantAccount(params: {
     email: createdAuth.email,
     displayName: cleanName,
     position: params.position,
+    ...districtField,
     addedBy: params.adminUid,
     createdAt: serverTimestamp(),
   });
@@ -236,6 +251,7 @@ export async function createSingleAdminOrAssistantAccount(params: {
     dni: cleanDni,
     role: 'admin',
     adminPosition: params.position,
+    ...districtField,
     schoolId: '',
     schoolName: '',
     saceCode: resolved.storedCode,
@@ -255,6 +271,7 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
   rows: BulkUserDraftRow[];
   accountType: BulkUserAccountType;
   defaultPassword: string;
+  defaultAssistantDistrict?: DistrictCode;
   existingSchools: School[];
   existingUsers: UserProfile[];
   adminUid: string;
@@ -264,6 +281,7 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
     rows,
     accountType,
     defaultPassword,
+    defaultAssistantDistrict,
     existingSchools,
     existingUsers,
     adminUid,
@@ -333,6 +351,28 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
       continue;
     }
 
+    const effectiveDistrict: DistrictCode | undefined =
+      accountType === 'asistente_tecnico'
+        ? row.assignedDistrict || defaultAssistantDistrict
+        : undefined;
+
+    if (
+      accountType === 'asistente_tecnico' &&
+      effectiveDistrict !== '18' &&
+      effectiveDistrict !== '18-B'
+    ) {
+      results.push({
+        rowId: row.id,
+        identifier: resolved.loginDisplay,
+        displayName: cleanName || '—',
+        authIdentifier: resolved.authEmail,
+        status: 'error',
+        message: 'Falta asignar el distrito (18 o 18-B) para el Asistente Técnico.',
+      });
+      onProgress?.(i + 1, total);
+      continue;
+    }
+
     if (
       knownEmails.has(resolved.authEmail.toLowerCase()) ||
       (resolved.storedCode && knownSaces.has(resolved.storedCode))
@@ -380,6 +420,7 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
           email: createdAuth.email,
           displayName: cleanName,
           position: 'asistente_tecnico',
+          assignedDistrict: effectiveDistrict,
           addedBy: adminUid,
           createdAt: serverTimestamp(),
         });
@@ -391,6 +432,7 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
           dni: cleanDni,
           role: 'admin',
           adminPosition: 'asistente_tecnico',
+          assignedDistrict: effectiveDistrict,
           schoolId: '',
           schoolName: '',
           saceCode: resolved.storedCode,
@@ -409,8 +451,8 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
           authIdentifier: resolved.loginDisplay,
           status: 'created',
           message: createdAuth.recovered
-            ? 'Cuenta existente recuperada y habilitada como Asistente Técnico.'
-            : 'Asistente Técnico (Administrador) creado correctamente.',
+            ? `Cuenta existente recuperada y habilitada como Asistente Técnico (Distrito ${effectiveDistrict}).`
+            : `Asistente Técnico creado correctamente (Distrito ${effectiveDistrict}).`,
           schoolAction: 'none',
         });
       } else {
@@ -475,6 +517,16 @@ export async function provisionBulkUsersWithDefaultPassword(params: {
   return results;
 }
 
+function parseDistrictCell(raw: string): DistrictCode | undefined {
+  const norm = raw.trim().toUpperCase().replace(/\s+/g, '');
+  if (!norm) return undefined;
+  if (norm === '18' || norm === 'DISTRITO18') return '18';
+  if (norm === '18-B' || norm === '18B' || norm === 'DISTRITO18-B' || norm === 'DISTRITO18B') {
+    return '18-B';
+  }
+  return undefined;
+}
+
 export async function downloadBulkUsersTemplateExcel(accountType: BulkUserAccountType) {
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Usuarios');
@@ -485,10 +537,10 @@ export async function downloadBulkUsersTemplateExcel(accountType: BulkUserAccoun
     ws.addRow(['050300045P01', 'ClaveCentro02']);
     ws.columns = [{ width: 24 }, { width: 24 }];
   } else {
-    ws.addRow(['CORREO_O_USUARIO', 'NOMBRE_ASISTENTE', 'DNI', 'CONTRASEÑA']);
-    ws.addRow(['asistente1@educatrachos.hn', 'Lic. Carlos Eduardo Méndez', '0501-1988-00987', 'Distrito18B*']);
-    ws.addRow(['AT-18B-02', 'Lic. Ana Sofía Hernández', '0503-1992-00321', '']);
-    ws.columns = [{ width: 32 }, { width: 32 }, { width: 20 }, { width: 22 }];
+    ws.addRow(['CORREO_O_USUARIO', 'NOMBRE_ASISTENTE', 'DNI', 'CONTRASEÑA', 'DISTRITO']);
+    ws.addRow(['asistente1@educatrachos.hn', 'Lic. Carlos Eduardo Méndez', '0501-1988-00987', 'Distrito18B*', '18-B']);
+    ws.addRow(['AT-18-02', 'Lic. Ana Sofía Hernández', '0503-1992-00321', '', '18']);
+    ws.columns = [{ width: 32 }, { width: 32 }, { width: 20 }, { width: 22 }, { width: 14 }];
   }
 
   const headerRow = ws.getRow(1);
@@ -561,6 +613,7 @@ export function parseBulkPasteText(
         displayName: parts[1] || '',
         dni: parts[2] || '',
         password: parts[3] || '',
+        assignedDistrict: parseDistrictCell(parts[4] || ''),
         schoolName: '',
         community: 'Omoa',
       });
@@ -599,6 +652,7 @@ export async function parseBulkUsersFile(
     const c2 = cellText(2);
     const c3 = cellText(3);
     const c4 = cellText(4);
+    const c5 = cellText(5);
 
     if (!c1 && !c2) return;
 
@@ -631,6 +685,7 @@ export async function parseBulkUsersFile(
         displayName: c2,
         dni: c3,
         password: c4,
+        assignedDistrict: parseDistrictCell(c5),
         schoolName: '',
         community: 'Omoa',
       });
