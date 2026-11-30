@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CalendarClock,
   CheckCircle2,
+  Clock,
   Download,
   Eye,
   FileSpreadsheet,
@@ -100,6 +101,10 @@ import {
   exportMediaPdf,
   exportMonthlyReportPdf,
 } from '../utils/exportPdf';
+import {
+  buildDeadlineLinkedColumns,
+  evaluateDeadlineColumnForSchool,
+} from '../utils/deadlineCompliance';
 import { ActivityComplianceAdmin } from './ActivityComplianceAdmin';
 import { ActivityComplianceChart } from './ActivityComplianceChart';
 import { AdminSchoolReportUpload } from './AdminSchoolReportUpload';
@@ -1327,55 +1332,194 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
     [consolidatedParteMensualSubset, consLevel, effectiveConsBasicaScope]
   );
 
+  const districtStatusSummary = useMemo(() => {
+    const activeScopedSchools = scopedSchools.filter((s) => s.active !== false);
+    const deadlineColumns = buildDeadlineLinkedColumns(
+      year,
+      districtDeadlines,
+      activeScopedSchools
+    );
+    const yearActiveActivities = scopedActivities.filter(
+      (a) => a.year === year && a.active !== false
+    );
+
+    const completedActivityPairs = new Set(
+      scopedActivityCompliances
+        .filter((c) => c.year === year && c.completed)
+        .map((c) => `${c.activityId}_${c.schoolId}`)
+    );
+
+    const schoolsWithPendingReportsSet = new Set<string>();
+    for (const sch of activeScopedSchools) {
+      for (const col of deadlineColumns) {
+        const evalRes = evaluateDeadlineColumnForSchool(
+          col,
+          sch,
+          yearPartesMensuales,
+          yearMonthlies,
+          yearAnnuals
+        );
+        if (
+          evalRes.levels.some(
+            (l) => l.status === 'missing' || l.status === 'draft' || l.status === 'returned'
+          )
+        ) {
+          schoolsWithPendingReportsSet.add(sch.id);
+          break;
+        }
+      }
+    }
+
+    for (const rep of yearPartesMensuales) {
+      if (rep.status === 'returned' || rep.status === 'draft') {
+        schoolsWithPendingReportsSet.add(rep.schoolId);
+      }
+    }
+    for (const rep of yearMonthlies) {
+      if (rep.status === 'returned' || rep.status === 'draft') {
+        schoolsWithPendingReportsSet.add(rep.schoolId);
+      }
+    }
+    for (const rep of yearAnnuals) {
+      if (rep.status === 'returned' || rep.status === 'draft') {
+        schoolsWithPendingReportsSet.add(rep.schoolId);
+      }
+    }
+
+    const schoolsWithPendingActivitiesSet = new Set<string>();
+    for (const act of yearActiveActivities) {
+      for (const schoolId of act.targetSchoolIds) {
+        if (
+          activeScopedSchools.some((s) => s.id === schoolId) &&
+          !completedActivityPairs.has(`${act.id}_${schoolId}`)
+        ) {
+          schoolsWithPendingActivitiesSet.add(schoolId);
+        }
+      }
+    }
+
+    const pendingReviewCount =
+      yearPartesMensuales.filter((r) => r.status === 'submitted').length +
+      yearMonthlies.filter((r) => r.status === 'submitted').length +
+      yearAnnuals.filter((r) => r.status === 'submitted').length;
+
+    return {
+      isLoaded:
+        yearReportsLoaded.parte && yearReportsLoaded.monthly && yearReportsLoaded.annual,
+      schoolsWithPendingReportsCount: schoolsWithPendingReportsSet.size,
+      schoolsWithPendingActivitiesCount: schoolsWithPendingActivitiesSet.size,
+      pendingReviewCount,
+      hasPendingItems:
+        schoolsWithPendingReportsSet.size > 0 ||
+        schoolsWithPendingActivitiesSet.size > 0 ||
+        pendingReviewCount > 0,
+    };
+  }, [
+    scopedSchools,
+    year,
+    districtDeadlines,
+    scopedActivities,
+    scopedActivityCompliances,
+    yearPartesMensuales,
+    yearMonthlies,
+    yearAnnuals,
+    yearReportsLoaded,
+  ]);
+
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-          <span className="font-semibold text-slate-900">
-            {isTechnicalAssistant
-              ? assistantDistrict
-                ? `Asistente Técnico · ${getDistrictLabel(assistantDistrict)}, Omoa`
-                : 'Asistente Técnico · Sin distrito asignado'
-              : 'Dirección Distrital N° 18-B, Omoa'}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>{scopedSchools.length} centros registrados</span>
-          <span aria-hidden="true">·</span>
-          <span>{pendingRequests.length} solicitudes pendientes</span>
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          {dlSavedBanner && (
-            <span className="text-xs font-medium text-emerald-700">
-              Fechas límite {year} guardadas
+      <div className="bg-white border border-slate-200 px-5 py-3 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs min-w-0">
+          {!districtStatusSummary.isLoaded ? (
+            <span className="inline-flex items-center gap-1.5 text-slate-500">
+              <Clock className="w-4 h-4 shrink-0" />
+              <span>Verificando estado de centros y reportes...</span>
+            </span>
+          ) : districtStatusSummary.hasPendingItems ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700 whitespace-nowrap">
+                <Clock className="w-4 h-4 shrink-0" />
+                <span>Estado:</span>
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {districtStatusSummary.schoolsWithPendingReportsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSectionChange?.('activities')}
+                    className="font-medium text-amber-900 hover:underline cursor-pointer"
+                  >
+                    {districtStatusSummary.schoolsWithPendingReportsCount}{' '}
+                    {districtStatusSummary.schoolsWithPendingReportsCount === 1
+                      ? 'centro con reportes pendientes'
+                      : 'centros con reportes pendientes'}
+                  </button>
+                )}
+                {districtStatusSummary.schoolsWithPendingReportsCount > 0 &&
+                  districtStatusSummary.schoolsWithPendingActivitiesCount > 0 && (
+                    <span className="text-slate-400" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                {districtStatusSummary.schoolsWithPendingActivitiesCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSectionChange?.('activities')}
+                    className="font-medium text-amber-900 hover:underline cursor-pointer"
+                  >
+                    {districtStatusSummary.schoolsWithPendingActivitiesCount}{' '}
+                    {districtStatusSummary.schoolsWithPendingActivitiesCount === 1
+                      ? 'centro con actividades pendientes de evidencia'
+                      : 'centros con actividades pendientes de evidencias'}
+                  </button>
+                )}
+                {(districtStatusSummary.schoolsWithPendingReportsCount > 0 ||
+                  districtStatusSummary.schoolsWithPendingActivitiesCount > 0) &&
+                  districtStatusSummary.pendingReviewCount > 0 && (
+                    <span className="text-slate-400" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                {districtStatusSummary.pendingReviewCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSectionChange?.('reviews')}
+                    className="font-medium text-blue-800 hover:underline cursor-pointer"
+                  >
+                    {districtStatusSummary.pendingReviewCount}{' '}
+                    {districtStatusSummary.pendingReviewCount === 1
+                      ? 'reporte por revisar'
+                      : 'reportes por revisar'}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>Distrito al día · Sin reportes ni actividades pendientes</span>
             </span>
           )}
-          {!isTechnicalAssistant && (
-            <button
-              type="button"
-              onClick={handleOpenDeadlinesModal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 cursor-pointer whitespace-nowrap"
-            >
-              <CalendarClock className="w-3.5 h-3.5 text-blue-700" />
-              Fechas límite de cuadros
-            </button>
-          )}
-          <div className="flex items-center gap-2">
-            <label className="text-xs text-slate-600">Año Lectivo:</label>
-            <select
-              value={year}
-              onChange={(e) => {
-                setYear(Number(e.target.value));
-                setDlSavedBanner(false);
-              }}
-              className="px-2.5 py-1.5 text-xs font-mono border border-slate-300 bg-white"
-            >
-              {[2025, 2026, 2027].map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <label htmlFor="admin-year-select" className="text-xs text-slate-600">
+            Año Lectivo:
+          </label>
+          <select
+            id="admin-year-select"
+            value={year}
+            onChange={(e) => {
+              setYear(Number(e.target.value));
+              setDlSavedBanner(false);
+            }}
+            className="px-2.5 py-1.5 text-xs font-mono border border-slate-300 bg-white"
+          >
+            {[2025, 2026, 2027].map((y) => (
+              <option key={y} value={y}>
+                {y}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -1584,6 +1728,39 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
       {/* SECTION 1: OVERVIEW */}
       {activeSection === 'overview' && (
         <div className="space-y-6">
+          <div className="bg-white border border-slate-200 px-5 py-3 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
+              <span className="font-semibold text-slate-900">
+                {isTechnicalAssistant
+                  ? assistantDistrict
+                    ? `Asistente Técnico · ${getDistrictLabel(assistantDistrict)}, Omoa`
+                    : 'Asistente Técnico · Sin distrito asignado'
+                  : 'Dirección Distrital N° 18-B, Omoa'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{scopedSchools.length} centros registrados</span>
+              <span aria-hidden="true">·</span>
+              <span>{pendingRequests.length} solicitudes pendientes</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              {dlSavedBanner && (
+                <span className="text-xs font-medium text-emerald-700">
+                  Fechas límite {year} guardadas
+                </span>
+              )}
+              {!isTechnicalAssistant && (
+                <button
+                  type="button"
+                  onClick={handleOpenDeadlinesModal}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 cursor-pointer whitespace-nowrap"
+                >
+                  <CalendarClock className="w-3.5 h-3.5 text-blue-700" />
+                  Fechas límite de cuadros
+                </button>
+              )}
+            </div>
+          </div>
+
           <ReportComplianceByLevelChart
             year={year}
             schools={scopedSchools}
@@ -2652,7 +2829,90 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
           </div>
 
           {/* Inspection panel */}
-          {(inspectingAnnual || inspectingParteMensual || inspectingMonthly) && (
+          {(inspectingAnnual || inspectingParteMensual || inspectingMonthly) && (() => {
+            const inspectedSchoolId =
+              inspectingAnnual?.schoolId ||
+              inspectingParteMensual?.schoolId ||
+              inspectingMonthly!.schoolId;
+            const inspectedYear =
+              inspectingAnnual?.year ||
+              inspectingParteMensual?.year ||
+              inspectingMonthly!.year;
+            const inspectedMonth = inspectingParteMensual?.month ?? inspectingMonthly?.month;
+            const inspectedLevel: EducationLevel =
+              inspectingAnnual?.level ||
+              inspectingParteMensual?.level ||
+              inspectingMonthly!.level;
+            const inspectedSchool = scopedSchools.find((s) => s.id === inspectedSchoolId);
+
+            const canonicalLevels: EducationLevel[] = ['prebasica', 'basica', 'media'];
+            const schoolLevelSet = new Set<EducationLevel>(inspectedSchool?.levels || []);
+            schoolLevelSet.add(inspectedLevel);
+
+            const siblingReportsByLevel = new Map<
+              EducationLevel,
+              AnnualReport | ParteMensualReport | MonthlyReport
+            >();
+
+            if (inspectingAnnual) {
+              for (const r of scopedAnnualReports) {
+                if (r.schoolId === inspectedSchoolId && r.year === inspectedYear) {
+                  schoolLevelSet.add(r.level);
+                  siblingReportsByLevel.set(r.level, r);
+                }
+              }
+              siblingReportsByLevel.set(inspectingAnnual.level, inspectingAnnual);
+            } else if (inspectingParteMensual) {
+              for (const r of scopedParteMensualReports) {
+                if (
+                  r.schoolId === inspectedSchoolId &&
+                  r.year === inspectedYear &&
+                  r.month === inspectedMonth
+                ) {
+                  schoolLevelSet.add(r.level);
+                  siblingReportsByLevel.set(r.level, r);
+                }
+              }
+              siblingReportsByLevel.set(inspectingParteMensual.level, inspectingParteMensual);
+            } else if (inspectingMonthly) {
+              for (const r of scopedMonthlyReports) {
+                if (
+                  r.schoolId === inspectedSchoolId &&
+                  r.year === inspectedYear &&
+                  r.month === inspectedMonth
+                ) {
+                  schoolLevelSet.add(r.level);
+                  siblingReportsByLevel.set(r.level, r);
+                }
+              }
+              siblingReportsByLevel.set(inspectingMonthly.level, inspectingMonthly);
+            }
+
+            const orderedLevels = canonicalLevels.filter((lvl) => schoolLevelSet.has(lvl));
+
+            const statusShortLabel = (st?: ReportStatus): { text: string; cls: string } => {
+              if (st === 'approved') return { text: 'Aprobado', cls: 'text-emerald-700' };
+              if (st === 'submitted') return { text: 'Por revisar', cls: 'text-blue-700' };
+              if (st === 'returned') return { text: 'Devuelto', cls: 'text-amber-700' };
+              if (st === 'draft') return { text: 'Borrador', cls: 'text-slate-500' };
+              return { text: 'Sin reporte', cls: 'text-slate-400' };
+            };
+
+            const handleSelectInspectedLevel = (lvl: EducationLevel) => {
+              const targetReport = siblingReportsByLevel.get(lvl);
+              if (!targetReport || lvl === inspectedLevel) return;
+              setEditingInspectedReport(false);
+              setReturnComment(targetReport.reviewComment || '');
+              if (inspectingAnnual) {
+                setInspectingAnnual(targetReport as AnnualReport);
+              } else if (inspectingParteMensual) {
+                setInspectingParteMensual(targetReport as ParteMensualReport);
+              } else if (inspectingMonthly) {
+                setInspectingMonthly(targetReport as MonthlyReport);
+              }
+            };
+
+            return (
             <div className="bg-white border border-blue-300 p-5 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
                 <div>
@@ -2663,20 +2923,20 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                     {inspectingAnnual
                       ? `${inspectingAnnual.schoolName} · Anual ${getSchoolLevelLabel(
                           inspectingAnnual.level,
-                          scopedSchools.find((s) => s.id === inspectingAnnual.schoolId)
+                          inspectedSchool
                         )}`
                       : inspectingParteMensual
                       ? `${inspectingParteMensual.schoolName} · Parte Mensual ${
                           MONTHS.find((m) => m.value === inspectingParteMensual.month)?.label
                         } ${getSchoolLevelLabel(
                           inspectingParteMensual.level,
-                          scopedSchools.find((s) => s.id === inspectingParteMensual.schoolId)
+                          inspectedSchool
                         )}`
                       : `${inspectingMonthly?.schoolName} · ${
                           MONTHS.find((m) => m.value === inspectingMonthly?.month)?.label
                         } ${getSchoolLevelLabel(
                           inspectingMonthly!.level,
-                          scopedSchools.find((s) => s.id === inspectingMonthly!.schoolId)
+                          inspectedSchool
                         )}`}
                   </h3>
                 </div>
@@ -2716,6 +2976,46 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                   </button>
                 </div>
               </div>
+
+              {orderedLevels.length > 1 && (
+                <div className="flex flex-wrap items-center gap-3 pb-1">
+                  <span className="text-xs font-medium text-slate-600">
+                    Niveles del centro:
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100">
+                    {orderedLevels.map((lvl) => {
+                      const sibling = siblingReportsByLevel.get(lvl);
+                      const isActive = lvl === inspectedLevel;
+                      const stInfo = statusShortLabel(sibling?.status);
+                      return (
+                        <button
+                          key={lvl}
+                          type="button"
+                          disabled={!sibling}
+                          onClick={() => handleSelectInspectedLevel(lvl)}
+                          title={
+                            sibling
+                              ? `Inspeccionar nivel ${getSchoolLevelLabel(lvl, inspectedSchool)}`
+                              : 'Este nivel aún no tiene reporte registrado para este período'
+                          }
+                          className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                            isActive
+                              ? 'bg-white text-slate-900 shadow-xs cursor-default'
+                              : sibling
+                              ? 'text-slate-700 hover:text-slate-900 hover:bg-white/60 cursor-pointer'
+                              : 'text-slate-400 opacity-60 cursor-not-allowed'
+                          }`}
+                        >
+                          <span>{getSchoolLevelLabel(lvl, inspectedSchool)}</span>
+                          <span className={`text-[11px] font-normal ${stInfo.cls}`}>
+                            · {stInfo.text}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {editingInspectedReport && (
                 <div className="p-3 bg-blue-50 border border-blue-200 text-xs text-blue-900 flex items-start gap-2">
@@ -2958,7 +3258,8 @@ export function AdminDashboard({ profile, activeSection, onSectionChange }: Admi
                 </div>
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* Review list table */}
           <div className="bg-white border border-slate-200 overflow-x-auto">

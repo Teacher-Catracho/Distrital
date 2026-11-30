@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Calendar, ClipboardCheck, ClipboardList, FileBarChart2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  ClipboardCheck,
+  ClipboardList,
+  Clock,
+  FileBarChart2,
+} from 'lucide-react';
 import { collection, doc, onSnapshot, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
@@ -14,11 +22,14 @@ import type {
   UserProfile,
 } from '../types/sace';
 import {
+  buildDeadlineLinkedColumns,
+  evaluateDeadlineColumnForSchool,
+} from '../utils/deadlineCompliance';
+import {
   DEFAULT_YEAR,
   MONTHS,
   buildActivityDueDateTime,
   formatDueDateTime,
-  formatShortDueDate,
   getActivityDeadlineInfo,
   getParcialLabel,
   getSchoolLevelLabel,
@@ -269,71 +280,230 @@ export function DirectorDashboard({
       );
   }, [activities, activityCompliances, school.id]);
 
+  const schoolStatusSummary = useMemo(() => {
+    const nowDate = new Date();
+    const nowLocalIso = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(nowDate.getDate()).padStart(2, '0')}T${String(nowDate.getHours()).padStart(
+      2,
+      '0'
+    )}:${String(nowDate.getMinutes()).padStart(2, '0')}`;
+
+    const deadlineColumns = buildDeadlineLinkedColumns(year, districtDeadlines, [school]);
+    const coveredKeys = new Set<string>();
+    const pendingReports: {
+      section: 'parteMensual' | 'monthly' | 'annual';
+      month?: number;
+      level?: EducationLevel;
+      isOverdue: boolean;
+    }[] = [];
+    let awaitingReviewCount = 0;
+
+    for (const col of deadlineColumns) {
+      const evalRes = evaluateDeadlineColumnForSchool(
+        col,
+        school,
+        parteMensualReports,
+        monthlyReports,
+        annualReports
+      );
+
+      for (const lvl of evalRes.levels) {
+        coveredKeys.add(`${col.kind}_${col.month ?? 0}_${lvl.level}`);
+      }
+
+      const unsentLevels = evalRes.levels.filter(
+        (l) => l.status === 'missing' || l.status === 'draft' || l.status === 'returned'
+      );
+
+      if (unsentLevels.length > 0) {
+        const dueDateTime = buildActivityDueDateTime(col.dueDate, col.dueTime);
+        pendingReports.push({
+          section:
+            col.kind === 'parteMensual'
+              ? 'parteMensual'
+              : col.kind === 'monthly'
+              ? 'monthly'
+              : 'annual',
+          month: col.month,
+          level: unsentLevels[0].level,
+          isOverdue: dueDateTime < nowLocalIso,
+        });
+      } else if (!evalRes.completed && evalRes.submittedCount > 0) {
+        awaitingReviewCount++;
+      }
+    }
+
+    for (const rep of parteMensualReports) {
+      const key = `parteMensual_${rep.month}_${rep.level}`;
+      if (!coveredKeys.has(key) && (rep.status === 'returned' || rep.status === 'draft')) {
+        coveredKeys.add(key);
+        pendingReports.push({
+          section: 'parteMensual',
+          month: rep.month,
+          level: rep.level,
+          isOverdue: rep.status === 'returned',
+        });
+      }
+    }
+
+    for (const rep of monthlyReports) {
+      const key = `monthly_${rep.month}_${rep.level}`;
+      if (!coveredKeys.has(key) && (rep.status === 'returned' || rep.status === 'draft')) {
+        coveredKeys.add(key);
+        pendingReports.push({
+          section: 'monthly',
+          month: rep.month,
+          level: rep.level,
+          isOverdue: rep.status === 'returned',
+        });
+      }
+    }
+
+    for (const rep of annualReports) {
+      const key = `annual_0_${rep.level}`;
+      if (!coveredKeys.has(key) && (rep.status === 'returned' || rep.status === 'draft')) {
+        coveredKeys.add(key);
+        pendingReports.push({
+          section: 'annual',
+          level: rep.level,
+          isOverdue: rep.status === 'returned',
+        });
+      }
+    }
+
+    const hasOverdueReports = pendingReports.some((r) => r.isOverdue);
+    const hasOverdueActivities = pendingActivities.some((a) => a.deadline.state === 'overdue');
+
+    return {
+      isLoaded: loadedFlags.parte && loadedFlags.monthly && loadedFlags.annual,
+      pendingReports,
+      pendingActivitiesCount: pendingActivities.length,
+      awaitingReviewCount,
+      hasAnyPending: pendingReports.length > 0 || pendingActivities.length > 0,
+      hasOverdue: hasOverdueReports || hasOverdueActivities,
+      hasOverdueReports,
+      hasOverdueActivities,
+    };
+  }, [
+    year,
+    districtDeadlines,
+    school,
+    parteMensualReports,
+    monthlyReports,
+    annualReports,
+    pendingActivities,
+    loadedFlags,
+  ]);
+
   return (
     <div className="space-y-6">
-      {/* Context controls bar */}
-      <div className="bg-white border border-slate-200 px-5 py-3.5 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-          <span className="font-semibold text-slate-900">{school.name}</span>
-          <span aria-hidden="true">·</span>
-          <span className="font-mono">{school.saceCode}</span>
-          <span aria-hidden="true">·</span>
-          <span>{school.community}</span>
+      {/* Year & School Compliance Status Bar */}
+      <div className="bg-white border border-slate-200 px-5 py-3 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-2.5 text-xs min-w-0">
+          {!schoolStatusSummary.isLoaded ? (
+            <span className="inline-flex items-center gap-1.5 text-slate-500">
+              <Clock className="w-4 h-4 shrink-0" />
+              <span>Verificando estado de reportes y actividades...</span>
+            </span>
+          ) : schoolStatusSummary.hasAnyPending ? (
+            <>
+              <span
+                className={`inline-flex items-center gap-1.5 font-semibold whitespace-nowrap ${
+                  schoolStatusSummary.hasOverdue ? 'text-red-700' : 'text-amber-700'
+                }`}
+              >
+                {schoolStatusSummary.hasOverdue ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                ) : (
+                  <Clock className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {schoolStatusSummary.hasOverdue
+                    ? 'Pendientes vencidos:'
+                    : 'Pendientes de envío:'}
+                </span>
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {schoolStatusSummary.pendingReports.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const first = schoolStatusSummary.pendingReports[0];
+                      if (first.month) {
+                        setSelectedMonth(clampSchoolMonth(first.month));
+                      }
+                      if (first.level && availableLevels.includes(first.level)) {
+                        setSelectedLevel(first.level);
+                      }
+                      onSectionChange(first.section);
+                    }}
+                    className={`font-medium hover:underline cursor-pointer ${
+                      schoolStatusSummary.hasOverdueReports
+                        ? 'text-red-800'
+                        : 'text-amber-900'
+                    }`}
+                  >
+                    {schoolStatusSummary.pendingReports.length}{' '}
+                    {schoolStatusSummary.pendingReports.length === 1
+                      ? 'reporte por enviar'
+                      : 'reportes por enviar'}
+                  </button>
+                )}
+                {schoolStatusSummary.pendingReports.length > 0 &&
+                  schoolStatusSummary.pendingActivitiesCount > 0 && (
+                    <span className="text-slate-400" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                {schoolStatusSummary.pendingActivitiesCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => onSectionChange('activities')}
+                    className={`font-medium hover:underline cursor-pointer ${
+                      schoolStatusSummary.hasOverdueActivities
+                        ? 'text-red-800'
+                        : 'text-amber-900'
+                    }`}
+                  >
+                    {schoolStatusSummary.pendingActivitiesCount}{' '}
+                    {schoolStatusSummary.pendingActivitiesCount === 1
+                      ? 'actividad pendiente de evidencia'
+                      : 'actividades pendientes de evidencias'}
+                  </button>
+                )}
+              </div>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>
+                Centro al día · Sin reportes ni actividades pendientes
+                {schoolStatusSummary.awaitingReviewCount > 0
+                  ? ` (${schoolStatusSummary.awaitingReviewCount} en revisión distrital)`
+                  : ''}
+              </span>
+            </span>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <label className="text-xs text-slate-600">Año:</label>
-            <select
-              value={year}
-              onChange={(e) => setYear(Number(e.target.value))}
-              className="px-2.5 py-1.5 text-xs font-mono border border-slate-300 bg-white"
-            >
-              {[2025, 2026, 2027].map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {activeSection !== 'overview' &&
-            activeSection !== 'activities' &&
-            activeSection !== 'history' && (
-            <div className="flex items-center gap-1 p-1 bg-slate-100">
-              {availableLevels.map((lvl) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => setSelectedLevel(lvl)}
-                  className={`px-3 py-1 text-xs font-medium cursor-pointer whitespace-nowrap ${
-                    selectedLevel === lvl
-                      ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {getSchoolLevelLabel(lvl, school)}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {(activeSection === 'monthly' || activeSection === 'parteMensual') && (
-            <div className="flex items-center gap-1.5">
-              <label className="text-xs text-slate-600">Mes:</label>
-              <select
-                value={clampSchoolMonth(selectedMonth)}
-                onChange={(e) => setSelectedMonth(Number(e.target.value))}
-                className="px-2.5 py-1.5 text-xs border border-slate-300 bg-white"
-              >
-                {SCHOOL_MONTHS.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+        <div className="flex items-center gap-2 shrink-0">
+          <label htmlFor="director-year-select" className="text-xs text-slate-600">
+            Año Lectivo:
+          </label>
+          <select
+            id="director-year-select"
+            value={year}
+            onChange={(e) => setYear(Number(e.target.value))}
+            className="px-2.5 py-1.5 text-xs font-mono border border-slate-300 bg-white"
+          >
+            {[2025, 2026, 2027].map((y) => (
+              <option key={y} value={y}>
+                {y}
+              </option>
+            ))}
+          </select>
         </div>
       </div>
 
@@ -356,6 +526,46 @@ export function DirectorDashboard({
           onSectionChange(target.section);
         }}
       />
+
+      {(activeSection === 'parteMensual' ||
+        activeSection === 'monthly' ||
+        activeSection === 'annual') && (
+        <div className="bg-white border border-slate-200 px-5 py-3 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-1 p-1 bg-slate-100">
+            {availableLevels.map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => setSelectedLevel(lvl)}
+                className={`px-3 py-1 text-xs font-medium cursor-pointer whitespace-nowrap ${
+                  selectedLevel === lvl
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {getSchoolLevelLabel(lvl, school)}
+              </button>
+            ))}
+          </div>
+
+          {(activeSection === 'monthly' || activeSection === 'parteMensual') && (
+            <div className="flex items-center gap-1.5">
+              <label className="text-xs text-slate-600">Mes:</label>
+              <select
+                value={clampSchoolMonth(selectedMonth)}
+                onChange={(e) => setSelectedMonth(Number(e.target.value))}
+                className="px-2.5 py-1.5 text-xs border border-slate-300 bg-white"
+              >
+                {SCHOOL_MONTHS.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      )}
 
       {activeSection === 'overview' && (
         <div className="space-y-6">
